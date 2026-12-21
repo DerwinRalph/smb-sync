@@ -44,8 +44,10 @@ if there is none, the installer offers to run `winget install Gyan.FFmpeg` for y
 2. On the PC, double-click `SMBSyncShrinker.exe` → **Yes**. It copies itself to
    `%LOCALAPPDATA%\Programs\SMB Sync Shrinker`, starts with Windows (no admin rights, no window) and appears
    in **Settings → Apps**, where it can be uninstalled.
-3. Nothing to configure: every minute it looks through this PC's shared folders (4 levels deep) for backup
-   folders with that marker, and skips any the phone has switched off (`"enabled": false`).
+3. Nothing to configure: when it starts it looks through this PC's shared folders (4 levels deep) for backup
+   folders with that marker, and skips any the phone has switched off (`"enabled": false`). After that it sleeps until a phone
+   leaves a `.smbsync-request` note at the top of a shared folder (written after each backup that copied
+   files); Windows reports the note at once and only that backup folder is processed. Nothing runs on a timer.
 
 Copies go to `<backup folder>\.smbsync\1080p\`, the live status to `<backup folder>\.smbsync\status.json`.
 Double-click it again to see what it's working on or to uninstall.

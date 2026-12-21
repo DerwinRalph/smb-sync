@@ -39,8 +39,8 @@ private class BackupPc(private val dir: File) : Remote {
         out.write(f(rel).readBytes())
     }
     override fun upload(rel: String, input: InputStream, mtime: Long, onBytes: (Long) -> Unit, stopped: () -> Boolean) {
-        // Only the app's own marker may be replaced; photos never.
-        if (f(rel).exists() && !rel.startsWith(".smbsync/")) throw AssertionError("backup tried to overwrite $rel on the PC")
+        // Only the app's own files (marker, "shrink now" note) may be replaced; photos never.
+        if (f(rel).exists() && !rel.startsWith(".smbsync")) throw AssertionError("backup tried to overwrite $rel on the PC")
         duringUpload(rel)
         val b = input.readBytes()
         f(rel).writeBytes(b)
@@ -244,6 +244,14 @@ class PhotoBackupTest {
         assertFalse(markerEnabled("""{"enabled": true, "shrinkVideos": false}""")) // backup on, shrinking off
         assertTrue(markerEnabled("""{"enabled": true, "shrinkVideos": true}"""))
         assertEquals(listOf(".smbsync/backup.json", "Camera/IMG_1.jpg"), pcFiles())
+    }
+
+    @Test
+    fun shrinkRequest_namesTheBackupFolder_atTheTopOfTheShare() {
+        requestShrink(pc, "Phone backup/S25/", 1234)
+        assertEquals("Phone backup/S25\n1234\n", File(pcDir, ".smbsync-request").readText())
+        requestShrink(pc, "", 5678) // the share itself; replacing the note is fine
+        assertEquals("\n5678\n", File(pcDir, ".smbsync-request").readText())
     }
 
     @Test

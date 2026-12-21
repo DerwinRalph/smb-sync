@@ -266,6 +266,17 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             }
             ok = r.errors.isEmpty()
             msg = r.summary()
+            // New files on the PC: tell the video shrinker straight away instead of it checking on a timer.
+            if (r.sent > 0 && SettingsStore.settings.value.photos.shrinkVideos) {
+                try {
+                    Smb(settings.pc.asPair()).use { root ->
+                        root.connect()
+                        requestShrink(root, ps.pcFolder, System.currentTimeMillis())
+                    }
+                } catch (e: Exception) {
+                    logger.add(LogType.INFO, "Couldn't ask the PC to shrink videos: ${friendlyError(e)}")
+                }
+            }
         } catch (e: SyncAbort) {
             ok = false
             msg = e.message ?: "Stopped"

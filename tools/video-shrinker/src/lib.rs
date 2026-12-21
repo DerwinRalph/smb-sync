@@ -830,6 +830,33 @@ mod tests {
     }
 
     #[test]
+    fn note_from_phone_is_noticed_and_points_at_its_backup() {
+        let t = std::env::temp_dir().join(format!("shrinktest-note-{}", std::process::id()));
+        let share = t.join("Share");
+        fs::create_dir_all(share.join("Phone A").join(APP_DIR)).unwrap();
+        fs::create_dir_all(share.join("Not a backup")).unwrap();
+        fs::write(share.join("Phone A").join(APP_DIR).join(MARKER), "{}").unwrap();
+        let (_w, rx) = watch_for_requests(&[share.clone()]).unwrap();
+
+        // A change inside the share's subfolders doesn't wake us; the note at the top does.
+        fs::write(share.join("Phone A").join("IMG_1.jpg"), "x").unwrap();
+        fs::write(share.join(REQUEST), "Phone A\n1797000000000\n").unwrap();
+        let note = rx.recv_timeout(Duration::from_secs(5)).expect("Windows reported the note");
+        assert_eq!(note.file_name().unwrap(), REQUEST);
+        assert_eq!(requested_folder(&note).unwrap(), share.join("Phone A"));
+
+        // Notes that point outside the share, or at a folder without the phone's marker, are ignored.
+        fs::write(share.join(REQUEST), "../elsewhere\n").unwrap();
+        assert!(requested_folder(&share.join(REQUEST)).is_none());
+        fs::write(share.join(REQUEST), "Not a backup\n").unwrap();
+        assert!(requested_folder(&share.join(REQUEST)).is_none());
+        fs::write(share.join(REQUEST), "\n").unwrap(); // the share itself, no marker there
+        assert!(requested_folder(&share.join(REQUEST)).is_none());
+        drop(_w);
+        fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
     fn phone_switch_in_marker() {
         let t = std::env::temp_dir().join(format!("shrinktest-marker-{}", std::process::id()));
         fs::create_dir_all(t.join(APP_DIR)).unwrap();
@@ -1338,39 +1365,30 @@ pub fn cli(args: &[String], console: bool) -> i32 {
         s.state = "starting".into();
         s.interval_minutes = cfg.interval_minutes;
     });
-    let mut writer_started = false;
+    if !dry {
+        live::start_writer(live.clone());
+    }
     let plain = |p: &Path| p.display().to_string().trim_start_matches(r"\\?\").to_string();
     let stop = || false;
-    loop {
-        let folders = match backup_folders(&cfg) {
-            Ok(f) => f,
-            Err(e) => return fail(e),
-        };
+    let mut known: Vec<Layout> = Vec::new();
+
+    // Works through the given backup folders, one after another.
+    let run = |folders: &[Layout], known: &mut Vec<Layout>| {
+        for l in folders {
+            if !known.iter().any(|k| k.src == l.src) {
+                known.push(l.clone());
+            }
+        }
         live.set_targets(
-            folders
+            known
                 .iter()
                 .map(|l| {
                     let m = load_manifest(&manifest_path(&l.state));
-                    // Seed "Recent" with the latest finished videos, so it isn't empty after a restart.
-                    let mut done: Vec<_> = m.values().cloned().collect();
-                    done.sort_by_key(|e| std::cmp::Reverse(e.at));
-                    let done = done.into_iter().take(8).map(|e| live::Done {
-                        file: e.rel, result: e.status, from: e.src_size, to: e.out_size, reason: e.reason, at: e.at,
-                    }).collect();
-                    live::Target { status: l.status.clone(), totals: totals(&m), done }
+                    live::Target { status: l.status.clone(), totals: totals(&m), done: vec![] }
                 })
                 .collect(),
         );
-        if !dry && !writer_started {
-            if !folders.is_empty() {
-                live::start_writer(live.clone());
-                writer_started = true;
-            }
-        }
-        if folders.is_empty() && console {
-            println!("{} no photo backup folders found on this PC's shared folders yet", stamp());
-        }
-        for l in &folders {
+        for l in folders {
             let _folder_lock = if dry {
                 None
             } else {
@@ -1418,24 +1436,118 @@ pub fn cli(args: &[String], console: bool) -> i32 {
                 Err(e) => log(&format!("pass failed: {e}")),
             }
         }
-        if once || dry {
-            // Let the phone see the final state of a one-off pass.
-            live.update(|s| {
-                s.state = "idle".into();
-                s.next_scan = 0;
-            });
-            if once {
-                for (p, s) in live.files() {
-                    live::write_status(&p, &s);
-                }
-            }
-            return 0;
-        }
-        let wait = Duration::from_secs(cfg.interval_minutes * 60);
         live.update(|s| {
             s.state = "idle".into();
-            s.next_scan = now_ms() + wait.as_millis() as u64;
+            s.next_scan = 0;
         });
-        std::thread::sleep(wait);
+    };
+
+    // A named source folder (unusual setups) keeps the old way: look every interval_minutes.
+    if cfg.source.is_some() {
+        loop {
+            match backup_folders(&cfg) {
+                Ok(f) => run(&f, &mut known),
+                Err(e) => return fail(e),
+            }
+            if once || dry {
+                return 0;
+            }
+            std::thread::sleep(Duration::from_secs(cfg.interval_minutes * 60));
+        }
     }
+
+    // Normal setup: start listening first (so nothing is missed), then one pass over every backup folder,
+    // then sleep until a phone leaves a "shrink now" note in a shared folder.
+    let mut watcher = None;
+    let mut rx = None;
+    if !once && !dry {
+        match watch_for_requests(&shared_folders()) {
+            Ok((w, r)) => {
+                watcher = Some(w);
+                rx = Some(r);
+            }
+            Err(e) => return fail(e),
+        }
+    }
+    match backup_folders(&cfg) {
+        Ok(f) => {
+            if f.is_empty() && console {
+                println!("{} no photo backup folders found on this PC's shared folders yet", stamp());
+            }
+            run(&f, &mut known)
+        }
+        Err(e) => return fail(e),
+    }
+    if once || dry {
+        if once {
+            for (p, s) in live.files() {
+                live::write_status(&p, &s);
+            }
+        }
+        return 0;
+    }
+    let _keep = watcher;
+    let Some(rx) = rx else { return 0 };
+    loop {
+        // Blocks until a note arrives; then waits a moment for the phone to finish writing.
+        let Ok(first) = rx.recv() else { return 0 };
+        let mut notes = vec![first];
+        while let Ok(p) = rx.recv_timeout(Duration::from_secs(2)) {
+            notes.push(p);
+        }
+        let mut folders: Vec<Layout> = Vec::new();
+        for note in notes {
+            if let Some(src) = requested_folder(&note) {
+                if marker_enabled(&src) {
+                    if let Ok(l) = layout(&src, None) {
+                        if !folders.iter().any(|f| f.src == l.src) {
+                            folders.push(l);
+                        }
+                    }
+                }
+            }
+        }
+        run(&folders, &mut known);
+    }
+}
+
+/// Asks Windows to report notes left at the top of these folders (not their subfolders, so ordinary
+/// changes elsewhere never wake us). Keep the returned watcher alive for as long as notes should arrive.
+pub fn watch_for_requests(
+    shares: &[PathBuf],
+) -> Result<(notify::RecommendedWatcher, std::sync::mpsc::Receiver<PathBuf>), String> {
+    use notify::Watcher;
+    let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
+    let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if let Ok(ev) = res {
+            for p in ev.paths {
+                if p.file_name().map_or(false, |n| n == REQUEST) {
+                    let _ = tx.send(p);
+                }
+            }
+        }
+    })
+    .map_err(|e| format!("can't watch the shared folders: {e}"))?;
+    for share in shares {
+        let _ = w.watch(share, notify::RecursiveMode::NonRecursive);
+    }
+    Ok((w, rx))
+}
+
+/// The note a phone leaves at the top of a shared folder after a backup: its first line is the backup
+/// folder inside that share ('/' separated, empty = the share itself).
+pub const REQUEST: &str = ".smbsync-request";
+
+/// The backup folder a note asks for, if it really is one (has the phone's marker) and stays inside the share.
+pub fn requested_folder(note: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(note).ok()?;
+    let rel = text.lines().next().unwrap_or("").trim().trim_matches('/');
+    if rel.split('/').any(|p| p == ".." || p.contains(':')) {
+        return None;
+    }
+    let mut dir = note.parent()?.to_path_buf();
+    for part in rel.split('/').filter(|p| !p.is_empty()) {
+        dir.push(part);
+    }
+    dir.join(APP_DIR).join(MARKER).is_file().then_some(dir)
 }

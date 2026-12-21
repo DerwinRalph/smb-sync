@@ -297,6 +297,13 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
             note = withContext(Dispatchers.IO) {
                 try {
                     Smb(t).use { smb -> smb.connect(); putMarker(smb, markerJson(p), System.currentTimeMillis()) }
+                    // Switched on: ask the PC to look at this folder now.
+                    if (p.auto && p.shrinkVideos) {
+                        Smb(SettingsStore.settings.value.pc.asPair()).use { root ->
+                            root.connect()
+                            requestShrink(root, p.pcFolder, System.currentTimeMillis())
+                        }
+                    }
                     null
                 } catch (e: Exception) {
                     "Couldn't reach the PC (${friendlyError(e)}). It will be told at the next backup."

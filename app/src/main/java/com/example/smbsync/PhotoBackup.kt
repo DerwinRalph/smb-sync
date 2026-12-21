@@ -11,6 +11,18 @@ const val APP_DIR = ".smbsync"
 /** Tells the PC video shrinker "this folder is a photo backup"; it only works on folders that have it. */
 const val MARKER = "$APP_DIR/backup.json"
 const val SHRINKER_STATUS = "$APP_DIR/status.json"
+/** The "shrink now" note left at the top of the PC share; Windows tells the shrinker the moment it appears. */
+const val SHRINK_REQUEST = ".smbsync-request"
+
+/**
+ * Leaves the "shrink now" note at the top of the share [shareRoot] (a connection with no folder set),
+ * naming the backup folder inside it. Only that one app file is written.
+ */
+fun requestShrink(shareRoot: Remote, pcFolder: String, now: Long) {
+    val text = cleanPath(pcFolder) + "\n" + now + "\n"
+    shareRoot.upload(SHRINK_REQUEST, text.byteInputStream(), now, {}, { false })
+}
+
 /** The PC video shrinker's record of every video it has handled (JSON lines). */
 const val SHRINKER_MANIFEST = "$APP_DIR/shrinker/manifest.jsonl"
 
