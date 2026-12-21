@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -483,18 +484,18 @@ private fun PhotoBackupSettings() {
         save { it.copy(phoneFolder = phone ?: it.phoneFolder, pcFolder = pcFolder ?: it.pcFolder) }
     }
 
-    Section("Photo backup")
-    FolderLine("Phone folder", ps.phoneFolder.removePrefix(storageRoot).trim('/').ifEmpty { "whole phone" }) { pickPhone = true }
-    FolderLine("PC folder", pcFolderLabel(settings.pc, ps), enabled = pcReady) { pickPc = true }
-    Picker("Check for new files", "Every " + fmtInterval(ps.intervalMin), PHOTO_INTERVALS.map { "Every " + fmtInterval(it) }) { i ->
+    SettingsHeader("Photo backup")
+    SettingRow("Phone folder", ps.phoneFolder.removePrefix(storageRoot).trim('/').ifEmpty { "whole phone" }) { pickPhone = true }
+    SettingRow("PC folder", pcFolderLabel(settings.pc, ps), enabled = pcReady) { pickPc = true }
+    ChoiceRow("Check for new files", "Every " + fmtInterval(ps.intervalMin), PHOTO_INTERVALS.map { "Every " + fmtInterval(it) }) { i ->
         save { it.copy(intervalMin = PHOTO_INTERVALS[i]) }
     }
-    Toggle("Only on Wi-Fi", null, ps.wifiOnly) { v -> save { it.copy(wifiOnly = v) } }
-    Toggle("Only while charging", null, ps.chargingOnly) { v -> save { it.copy(chargingOnly = v) } }
-    Picker("Recheck all files with the PC", recheckLabel(ps.recheckDays), RECHECK_DAYS.map(::recheckLabel)) { i ->
+    SwitchRow("Only on Wi-Fi", checked = ps.wifiOnly) { v -> save { it.copy(wifiOnly = v) } }
+    SwitchRow("Only while charging", checked = ps.chargingOnly) { v -> save { it.copy(chargingOnly = v) } }
+    ChoiceRow("Recheck all files with the PC", recheckLabel(ps.recheckDays), RECHECK_DAYS.map(::recheckLabel)) { i ->
         save { it.copy(recheckDays = RECHECK_DAYS[i]) }
     }
-    OutlinedButton(onClick = { confirmRecheck = true }, modifier = Modifier.fillMaxWidth()) { Text("Recheck now") }
+    SettingRow("Recheck now", "Compares every file with the PC") { confirmRecheck = true }
 
     if (pickPhone) FolderPicker(
         "Back up from this phone folder",
@@ -576,22 +577,93 @@ private fun ShrinkSettingsSection() {
     val quality = listOf("smaller" to "Smaller files", "balanced" to "Balanced", "higher" to "Higher quality")
     val savings = listOf(10, 20, 30)
 
-    Section("Shrink videos")
-    Picker("Only videos bigger than", if (ps.minSizeMb == 0) "Any size" else "${ps.minSizeMb} MB",
+    SettingsHeader("Shrink videos")
+    ChoiceRow("Only videos bigger than", if (ps.minSizeMb == 0) "Any size" else "${ps.minSizeMb} MB",
         sizes.map { if (it == 0) "Any size" else "$it MB" }) { i -> change { it.copy(minSizeMb = sizes[i]) } }
-    Picker("Only videos above", if (ps.aboveP == 0) "Any resolution" else "${ps.aboveP}p",
+    ChoiceRow("Only videos above", if (ps.aboveP == 0) "Any resolution" else "${ps.aboveP}p",
         above.map { if (it == 0) "Any resolution" else "${it}p" }) { i -> change { it.copy(aboveP = above[i]) } }
-    Picker("Shrink to", "${ps.targetP}p", targets.map { "${it}p" }) { i -> change { it.copy(targetP = targets[i]) } }
-    Picker("HDR videos", hdr.firstOrNull { it.first == ps.hdrMode }?.second ?: "Keep HDR", hdr.map { it.second }) { i ->
+    ChoiceRow("Shrink to", "${ps.targetP}p", targets.map { "${it}p" }) { i -> change { it.copy(targetP = targets[i]) } }
+    ChoiceRow("HDR videos", hdr.firstOrNull { it.first == ps.hdrMode }?.second ?: "Keep HDR", hdr.map { it.second }) { i ->
         change { it.copy(hdrMode = hdr[i].first) }
     }
-    Toggle("Shrink slow-motion videos", null, ps.shrinkSlowMo) { v -> change { it.copy(shrinkSlowMo = v) } }
-    Picker("Quality", quality.firstOrNull { it.first == ps.quality }?.second ?: "Balanced", quality.map { it.second }) { i ->
+    SwitchRow("Shrink slow-motion videos", checked = ps.shrinkSlowMo) { v -> change { it.copy(shrinkSlowMo = v) } }
+    ChoiceRow("Quality", quality.firstOrNull { it.first == ps.quality }?.second ?: "Balanced", quality.map { it.second }) { i ->
         change { it.copy(quality = quality[i].first) }
     }
-    Picker("Keep a copy only if it saves at least", "${ps.minSavingPercent}%", savings.map { "$it%" }) { i ->
+    ChoiceRow("Keep a copy only if it saves at least", "${ps.minSavingPercent}%", savings.map { "$it%" }) { i ->
         change { it.copy(minSavingPercent = savings[i]) }
     }
+}
+
+/** Section title on the Settings tab: small, in the accent colour. */
+@Composable
+private fun SettingsHeader(title: String) {
+    Text(
+        title, Modifier.padding(start = 20.dp, end = 20.dp, top = 24.dp, bottom = 4.dp),
+        style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary,
+    )
+}
+
+/** One settings row: name, current value under it in grey, optional control on the right; the whole row taps. */
+@Composable
+private fun SettingRow(
+    title: String, value: String? = null, enabled: Boolean = true,
+    trailing: (@Composable () -> Unit)? = null, onClick: () -> Unit,
+) {
+    Column {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 64.dp).clickable(enabled = enabled, onClick = onClick)
+                .padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                val alpha = if (enabled) 1f else 0.38f
+                Text(title, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = alpha))
+                if (value != null) Text(
+                    value, style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (trailing != null) {
+                Spacer(Modifier.width(16.dp))
+                trailing()
+            }
+        }
+        HorizontalDivider(Modifier.padding(horizontal = 20.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+    }
+}
+
+/** A row whose value is picked from a short list in a small dialog with radio buttons. */
+@Composable
+private fun ChoiceRow(title: String, current: String, options: List<String>, onPick: (Int) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    SettingRow(title, current) { open = true }
+    if (open) AlertDialog(
+        onDismissRequest = { open = false },
+        title = { Text(title) },
+        text = {
+            Column {
+                options.forEachIndexed { i, o ->
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { onPick(i); open = false },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(selected = o == current, onClick = { onPick(i); open = false })
+                        Spacer(Modifier.width(8.dp))
+                        Text(o, style = MaterialTheme.typography.bodyLarge)
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = { TextButton(onClick = { open = false }) { Text("Cancel") } },
+    )
+}
+
+/** A row with a switch; tapping anywhere on it flips the switch. */
+@Composable
+private fun SwitchRow(title: String, value: String? = null, checked: Boolean, onChange: (Boolean) -> Unit) {
+    SettingRow(title, value, trailing = { Switch(checked, onChange) }) { onChange(!checked) }
 }
 
 /** "Phone folder   DCIM   Change" */
@@ -620,11 +692,9 @@ private fun SettingsScreen(onAllLogs: () -> Unit) {
     val dirty = pc.copy(host = pc.host.trim(), share = cleanShare(pc.share), username = pc.username.trim()) != settings.pc
 
     Scaffold(topBar = { TopAppBar(title = { Text("Settings") }) }) { pad ->
-        Column(
-            Modifier.fillMaxSize().padding(pad).imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Section("PC")
+        Column(Modifier.fillMaxSize().padding(pad).imePadding().verticalScroll(rememberScrollState())) {
+            SettingsHeader("PC")
+            Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { Field("PC name or IP address", pc.host, "e.g. 192.168.1.20") { pc = pc.copy(host = it) } }
                 Spacer(Modifier.width(8.dp))
@@ -665,20 +735,21 @@ private fun SettingsScreen(onAllLogs: () -> Unit) {
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            }
 
             PhotoBackupSettings()
             ShrinkSettingsSection()
 
-            Section("Speed limit")
-            Picker("Upload (to PC)", speedLimitLabel(settings.uploadLimitKb), SPEED_LIMITS_KB.map(::speedLimitLabel)) { i ->
+            SettingsHeader("Speed limit")
+            ChoiceRow("Upload (to PC)", speedLimitLabel(settings.uploadLimitKb), SPEED_LIMITS_KB.map(::speedLimitLabel)) { i ->
                 SettingsStore.update { it.copy(uploadLimitKb = SPEED_LIMITS_KB[i]) }
             }
-            Picker("Download (from PC)", speedLimitLabel(settings.downloadLimitKb), SPEED_LIMITS_KB.map(::speedLimitLabel)) { i ->
+            ChoiceRow("Download (from PC)", speedLimitLabel(settings.downloadLimitKb), SPEED_LIMITS_KB.map(::speedLimitLabel)) { i ->
                 SettingsStore.update { it.copy(downloadLimitKb = SPEED_LIMITS_KB[i]) }
             }
 
-            Section("Logs")
-            OutlinedButton(onClick = onAllLogs, modifier = Modifier.fillMaxWidth()) { Text("All logs") }
+            SettingsHeader("Logs")
+            SettingRow("All logs", "Every folder pair and photo backup") { onAllLogs() }
             Spacer(Modifier.height(24.dp))
         }
     }
