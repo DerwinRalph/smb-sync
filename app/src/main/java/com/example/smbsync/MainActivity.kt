@@ -258,6 +258,8 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
     // A preview shown either before turning on for the first time (turningOn) or from the Preview button.
     var preview by remember { mutableStateOf<Result<List<BackupItem>>?>(null) }
     var turningOn by remember { mutableStateOf(false) }
+    // Turning on Shrink videos the first time shows what the phone will replace and needs an OK.
+    var askAllow by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf<String?>(null) }
     val dim = MaterialTheme.colorScheme.onSurfaceVariant
     val small = MaterialTheme.typography.bodySmall
@@ -397,13 +399,20 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text("Shrink videos", style = MaterialTheme.typography.titleMedium)
-                                Text("1080p copies, made on your PC", style = small, color = dim)
+                                Text("Old videos on this phone become 1080p copies; originals stay on the PC", style = small, color = dim)
                             }
-                            Switch(ps.shrinkVideos, { v -> save { it.copy(shrinkVideos = v) }; tellPc() })
+                            Switch(ps.shrinkVideos, { v ->
+                                if (v && !ps.freeSpace) askAllow = true // first time: show what will be replaced
+                                else { save { it.copy(shrinkVideos = v) }; tellPc() }
+                            })
                         }
                         // Shown only while the PC is shrinking; found through this backup's .smbsync folder.
                         if (ps.shrinkVideos) ShrinkerPanel(target, active = visible)
-                        if (ps.shrinkVideos) FreeUpSpace(ps, target)
+                        FreeUpSpace(ps, target, askAllow, onAsked = { askAllow = false }) {
+                            save { it.copy(shrinkVideos = true, freeSpace = true) }
+                            tellPc()
+                            Scheduler.syncNow(ctx, PHOTOS_ID)
+                        }
                     }
 
                 }
@@ -461,41 +470,39 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
 }
 
 /**
- * Third switch: swap old videos for the PC's small copies. Turning it on shows exactly what would be swapped
- * and how much it frees, and does nothing until confirmed. Shows what has been freed and the trash.
+ * Part of Shrink videos: what the phone has freed and its trash. When [ask] is set (Shrink videos turned on
+ * for the first time) it shows exactly what would be replaced and how much it frees; [onAllow] only on OK.
  */
 @Composable
-private fun FreeUpSpace(ps: PhotoSettings, target: SyncPair) {
-    val ctx = LocalContext.current
+private fun FreeUpSpace(ps: PhotoSettings, target: SyncPair, ask: Boolean, onAsked: () -> Unit, onAllow: () -> Unit) {
     val scope = rememberCoroutineScope()
-    var checking by remember { mutableStateOf(false) }
     var plan by remember { mutableStateOf<Result<List<SwapItem>>?>(null) }
     var refresh by remember { mutableStateOf(0) }
     val swaps = remember(refresh, ps.freeSpace) { PairStore.swapLedger().all().values }
     val trashBytes = remember(refresh, ps.freeSpace) { swapTrash().size() }
     val small = MaterialTheme.typography.bodySmall
     val dim = MaterialTheme.colorScheme.onSurfaceVariant
-    fun set(on: Boolean) {
-        SettingsStore.update { it.copy(photos = it.photos.copy(freeSpace = on)) }
+    LaunchedEffect(ask) {
+        if (!ask) return@LaunchedEffect
+        plan = withContext(Dispatchers.IO) {
+            runCatching {
+                Smb(target).use { smb ->
+                    VideoSwap(File(ps.phoneFolder), smb, PairStore.swapLedger(), swapTrash(), minAgeDays = ps.swapAfterDays).plan()
+                }
+            }
+        }
+        onAsked()
     }
-
-    HorizontalDivider(Modifier.padding(vertical = 12.dp))
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text("Free up space", style = MaterialTheme.typography.titleMedium)
-            Text(
-                "Swap " + (if (ps.swapAfterDays == 0) "videos" else "videos older than ${ps.swapAfterDays} days") + " for the copies",
-                style = small, color = dim,
-            )
-        }
-        if (checking) {
-            CircularProgressIndicator(Modifier.height(20.dp).width(20.dp), strokeWidth = 2.dp)
-            Spacer(Modifier.width(12.dp))
-        }
-        Switch(ps.freeSpace, { on ->
-            if (!on) set(false)
-            else {
-                checking = true
+    if (ask) Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        CircularProgressIndicator(Modifier.height(16.dp).width(16.dp), strokeWidth = 2.dp)
+        Spacer(Modifier.width(8.dp))
+        Text("Checking which videos have copies…", style = small, color = dim)
+    }
+    // Shrinking was on before this switch also freed space: ask once.
+    if (ps.shrinkVideos && !ps.freeSpace && !ask && plan == null) {
+        Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Shrinking now also frees space on this phone. Needs your OK once.", Modifier.weight(1f), style = small, color = dim)
+            TextButton(onClick = {
                 scope.launch {
                     plan = withContext(Dispatchers.IO) {
                         runCatching {
@@ -504,12 +511,11 @@ private fun FreeUpSpace(ps: PhotoSettings, target: SyncPair) {
                             }
                         }
                     }
-                    checking = false
                 }
-            }
-        }, enabled = !checking)
+            }) { Text("Review") }
+        }
     }
-    if (swaps.isNotEmpty()) {
+    if (ps.shrinkVideos && ps.freeSpace && swaps.isNotEmpty()) {
         Spacer(Modifier.height(6.dp))
         val freed = swaps.sumOf { it.origSize - it.copySize }
         Text("${swaps.size} video${if (swaps.size == 1) "" else "s"} made smaller · ${fmtBytes(freed)} freed", style = MaterialTheme.typography.bodyMedium)
@@ -532,25 +538,24 @@ private fun FreeUpSpace(ps: PhotoSettings, target: SyncPair) {
         val close = { plan = null }
         AlertDialog(
             onDismissRequest = close,
-            title = { Text("Free up space?") },
+            title = { Text("Shrink videos on this phone?") },
             text = {
                 Column {
+                    Text(
+                        "Videos " + (if (ps.swapAfterDays > 0) "older than ${ps.swapAfterDays} days " else "") +
+                            "are replaced by their 1080p copies once the PC has made them. Full-quality originals stay on the PC; " +
+                            "each video is checked byte for byte first, and the phone's originals are kept in the app's trash: " +
+                            "${trashLabel(ps.trashHours).lowercase()}.",
+                        style = small, color = dim,
+                    )
+                    Spacer(Modifier.height(8.dp))
                     when {
                         items == null -> Text(friendlyError(res.exceptionOrNull()!!), color = MaterialTheme.colorScheme.error)
-                        items.isEmpty() -> Text(
-                            "Nothing to swap yet: no videos " + (if (ps.swapAfterDays > 0) "older than ${ps.swapAfterDays} days " else "") +
-                                "have a copy on the PC. Turn it on and it happens by itself as copies are made.",
-                        )
+                        items.isEmpty() -> Text("Right now: nothing to replace yet.")
                         else -> {
-                            Text("${items.size} video${if (items.size == 1) "" else "s"} will be swapped for their copies, freeing ${fmtBytes(items.sumOf { it.saves })}.")
+                            Text("Right now: ${items.size} video${if (items.size == 1) "" else "s"}, freeing ${fmtBytes(items.sumOf { it.saves })}.")
                             Spacer(Modifier.height(6.dp))
-                            Text(
-                                "Full-quality originals stay on the PC. Each video is checked byte for byte first; the phone's " +
-                                    "originals are kept in the app's trash: ${trashLabel(ps.trashHours).lowercase()}.",
-                                style = small, color = dim,
-                            )
-                            Spacer(Modifier.height(8.dp))
-                            LazyColumn(Modifier.heightIn(max = 280.dp)) {
+                            LazyColumn(Modifier.heightIn(max = 240.dp)) {
                                 items(items, key = { it.rel }) { v ->
                                     Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
                                         Text(v.rel.substringAfterLast('/'), Modifier.weight(1f), style = small, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
@@ -563,11 +568,7 @@ private fun FreeUpSpace(ps: PhotoSettings, target: SyncPair) {
                 }
             },
             confirmButton = {
-                if (items != null) TextButton(onClick = {
-                    set(true)
-                    Scheduler.syncNow(ctx, PHOTOS_ID)
-                    close()
-                }) { Text(if (items.isEmpty()) "Turn on" else "Free up ${fmtBytes(items.sumOf { it.saves })}") }
+                if (items != null) TextButton(onClick = { onAllow(); close() }) { Text("Allow") }
             },
             dismissButton = { TextButton(onClick = close) { Text("Cancel") } },
         )
@@ -790,8 +791,7 @@ private fun FreeSpaceSettings() {
     var confirm by remember { mutableStateOf(false) }
     var trashBytes by remember { mutableStateOf(swapTrash().size()) }
     fun set(f: (PhotoSettings) -> PhotoSettings) = SettingsStore.update { it.copy(photos = f(it.photos)) }
-    SettingsHeader("Free up space")
-    ChoiceRow("Swap videos", swapAfterLabel(ps.swapAfterDays), SWAP_AFTER_DAYS.map(::swapAfterLabel)) { i -> set { it.copy(swapAfterDays = SWAP_AFTER_DAYS[i]) } }
+    ChoiceRow("Replace videos on the phone", swapAfterLabel(ps.swapAfterDays), SWAP_AFTER_DAYS.map(::swapAfterLabel)) { i -> set { it.copy(swapAfterDays = SWAP_AFTER_DAYS[i]) } }
     ChoiceRow("Keep replaced originals in trash", trashLabel(ps.trashHours), TRASH_HOURS.map(::trashLabel)) { i -> set { it.copy(trashHours = TRASH_HOURS[i]) } }
     SettingRow("Empty trash now", if (trashBytes > 0) fmtBytes(trashBytes) + " in trash" else "Trash is empty", enabled = trashBytes > 0) { confirm = true }
     if (confirm) AlertDialog(

@@ -272,7 +272,7 @@ data class PhotoSettings(
     /** "smaller", "balanced" or "higher". */
     val quality: String = "balanced",
     val minSavingPercent: Int = 20,
-    /** Third switch: swap the phone's videos for the PC's small copies. Off until the user confirms a preview. */
+    /** The user allowed Shrink videos to replace the phone's videos with the PC's copies (asked once, with a preview). */
     val freeSpace: Boolean = false,
     /** Only videos older than this many days are swapped. */
     val swapAfterDays: Int = 30,
@@ -287,7 +287,7 @@ val PHOTO_INTERVALS = listOf(15L, 30L, 60L, 360L, 1440L)
 val RECHECK_DAYS = listOf(0, 1, 3, 7, 10, 30)
 val SWAP_AFTER_DAYS = listOf(0, 7, 30, 90)
 val TRASH_HOURS = listOf(0, 2, 24, 168, 720)
-fun swapAfterLabel(d: Int) = if (d == 0) "Any age" else "Older than $d days"
+fun swapAfterLabel(d: Int) = if (d == 0) "Any age" else "When older than $d days"
 fun trashLabel(h: Int) = when (h) { 0 -> "Delete right away"; 2 -> "2 hours"; 24 -> "1 day"; 168 -> "7 days"; else -> "${h / 24} days" }
 
 /** The app's trash for replaced originals: hidden, on the same storage as the photos (instant moves). */
