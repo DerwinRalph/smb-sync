@@ -203,11 +203,39 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
 
     private fun flushScan() {
         if (pendingScan.isEmpty()) return
+        val paths = pendingScan.toTypedArray()
+        pendingScan.clear()
+        scanAndWait(paths)
+        // The gallery sometimes misses a file put where another one just was (a swapped video): check, scan again.
+        if (paths.size > 200) return
+        val missing = paths.filter { !indexed(it) }
+        if (missing.isEmpty()) return
+        Thread.sleep(1500)
+        scanAndWait(missing.toTypedArray())
+    }
+
+    private fun scanAndWait(paths: Array<String>) {
+        val done = java.util.concurrent.CountDownLatch(paths.size)
         try {
-            android.media.MediaScannerConnection.scanFile(applicationContext, pendingScan.toTypedArray(), null, null)
+            android.media.MediaScannerConnection.scanFile(applicationContext, paths, null) { _, _ -> done.countDown() }
+            done.await(30L + paths.size / 10, TimeUnit.SECONDS)
         } catch (_: Exception) {
         }
-        pendingScan.clear()
+    }
+
+    /** True when the media index has [path] at its current size (or it isn't a file any more). */
+    private fun indexed(path: String): Boolean {
+        val f = java.io.File(path)
+        if (!f.isFile) return true
+        return try {
+            applicationContext.contentResolver.query(
+                android.provider.MediaStore.Files.getContentUri("external"),
+                arrayOf(android.provider.MediaStore.MediaColumns.SIZE),
+                "${android.provider.MediaStore.MediaColumns.DATA}=?", arrayOf(path), null,
+            )?.use { c -> c.moveToFirst() && c.getLong(0) == f.length() } ?: true
+        } catch (_: Exception) {
+            true
+        }
     }
 
     /** One-time pass per pair so files synced by earlier versions of the app show up in Gallery. */

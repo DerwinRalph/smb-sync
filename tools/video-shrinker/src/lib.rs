@@ -1585,7 +1585,9 @@ pub fn cli(args: &[String], console: bool) -> i32 {
     let mut known: Vec<Layout> = Vec::new();
 
     // Works through the given backup folders, one after another.
-    let run = |folders: &[Layout], known: &mut Vec<Layout>| {
+    // Returns the folders that still have videos too new to touch, so they get another pass soon.
+    let run = |folders: &[Layout], known: &mut Vec<Layout>| -> Vec<Layout> {
+        let mut again = Vec::new();
         for l in folders {
             if !known.iter().any(|k| k.src == l.src) {
                 known.push(l.clone());
@@ -1638,6 +1640,9 @@ pub fn cli(args: &[String], console: bool) -> i32 {
                     log(&format!("dry run: {} to process, {} still arriving", s.to_do.len(), s.waiting));
                 }
                 Ok(s) => {
+                    if s.waiting > 0 {
+                        again.push(l.clone());
+                    }
                     if s.shrunk + s.kept + s.failed > 0 || once {
                         log(&format!(
                             "pass done: {} shrunk (saved {:.1} MB), {} kept as is, {} failed, {} waiting",
@@ -1652,13 +1657,16 @@ pub fn cli(args: &[String], console: bool) -> i32 {
             s.state = "idle".into();
             s.next_scan = 0;
         });
+        again
     };
 
     // A named source folder (unusual setups) keeps the old way: look every interval_minutes.
     if cfg.source.is_some() {
         loop {
             match backup_folders(&cfg) {
-                Ok(f) => run(&f, &mut known),
+                Ok(f) => {
+                    run(&f, &mut known);
+                }
                 Err(e) => return fail(e),
             }
             if once || dry {
@@ -1681,7 +1689,7 @@ pub fn cli(args: &[String], console: bool) -> i32 {
             Err(e) => return fail(e),
         }
     }
-    match backup_folders(&cfg) {
+    let mut retry = match backup_folders(&cfg) {
         Ok(f) => {
             if f.is_empty() && console {
                 println!("{} no photo backup folders found on this PC's shared folders yet", stamp());
@@ -1689,7 +1697,7 @@ pub fn cli(args: &[String], console: bool) -> i32 {
             run(&f, &mut known)
         }
         Err(e) => return fail(e),
-    }
+    };
     if once || dry {
         if once {
             for (p, s) in live.files() {
@@ -1700,15 +1708,43 @@ pub fn cli(args: &[String], console: bool) -> i32 {
     }
     let _keep = watcher;
     let Some(rx) = rx else { return 0 };
+    // Videos that were too new get another pass once they are old enough (a few tries, then the next note).
+    let wait_again = Duration::from_secs(cfg.min_age_secs.max(30) + 5);
+    let mut tries = 0;
     loop {
-        // Blocks until a note arrives; then waits a moment for the phone to finish writing.
-        let Ok(first) = rx.recv() else { return 0 };
-        stop_flag.store(false, std::sync::atomic::Ordering::SeqCst); // a new request ends a stop
-        let mut notes = vec![first];
-        while let Ok(p) = rx.recv_timeout(Duration::from_secs(2)) {
-            notes.push(p);
+        // Blocks until a note arrives (or, with videos still too new, until they are old enough).
+        let first = if retry.is_empty() || tries >= 10 {
+            tries = 0;
+            retry.clear();
+            match rx.recv() {
+                Ok(p) => Some(p),
+                Err(_) => return 0,
+            }
+        } else {
+            match rx.recv_timeout(wait_again) {
+                Ok(p) => Some(p),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(_) => return 0,
+            }
+        };
+        let mut notes = Vec::new();
+        if let Some(first) = first {
+            stop_flag.store(false, std::sync::atomic::Ordering::SeqCst); // a new request ends a stop
+            tries = 0;
+            notes.push(first);
+            // Then waits a moment for the phone to finish writing.
+            while let Ok(p) = rx.recv_timeout(Duration::from_secs(2)) {
+                notes.push(p);
+            }
+        } else {
+            tries += 1;
         }
         let mut folders: Vec<Layout> = Vec::new();
+        for l in retry.drain(..) {
+            if marker_enabled(&l.src) && !folders.iter().any(|f| f.src == l.src) {
+                folders.push(l);
+            }
+        }
         for note in notes {
             if let Some(src) = requested_folder(&note) {
                 if marker_enabled(&src) {
@@ -1720,7 +1756,7 @@ pub fn cli(args: &[String], console: bool) -> i32 {
                 }
             }
         }
-        run(&folders, &mut known);
+        retry = run(&folders, &mut known);
     }
 }
 
