@@ -87,11 +87,11 @@ object Scheduler {
         wm.cancelAllWorkByTag(timedTag(id))
     }
 
-    fun syncNow(ctx: Context, id: String) {
+    fun syncNow(ctx: Context, id: String, allowDeletes: Boolean = false) {
         SyncStatus.set(id, Progress("Starting…"))
         val req = OneTimeWorkRequestBuilder<SyncWorker>()
             .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-            .setInputData(workDataOf("pairId" to id, "manual" to true))
+            .setInputData(workDataOf("pairId" to id, "manual" to true, "allowDeletes" to allowDeletes))
             .build()
         WorkManager.getInstance(ctx).enqueueUniqueWork(manualName(id), ExistingWorkPolicy.REPLACE, req)
     }
@@ -227,7 +227,7 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
         }
     }
 
-    /** Photo backup: copies new camera files to the saved PC. Never deletes anything. */
+    /** Photo backup: copies new camera files to the saved PC; with two-way deletes on, also mirrors deletions. */
     private fun runPhotos(manual: Boolean, foreground: Boolean) {
         val settings = SettingsStore.settings.value
         val ps = settings.photos
@@ -241,7 +241,8 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             if (!ps.configured) throw SyncAbort("Photo backup is not set up yet")
             // Now and then compare every file with the PC again, so files removed there are copied back.
             val now = System.currentTimeMillis()
-            if (ps.recheckDays > 0 && now - ps.lastRecheck >= ps.recheckDays * 86_400_000L) {
+            // (Not with two-way deletes: there a file missing on the PC means "deleted", not "copy it back".)
+            if (!ps.syncDeletes && ps.recheckDays > 0 && now - ps.lastRecheck >= ps.recheckDays * 86_400_000L) {
                 if (ps.lastRecheck > 0) logger.add(LogType.INFO, "Rechecking every file with the PC (every ${ps.recheckDays} days)")
                 PairStore.resetState(PHOTOS_ID)
                 SettingsStore.update { it.copy(photos = it.photos.copy(lastRecheck = now)) }
@@ -251,7 +252,20 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             val ledger = PairStore.swapLedger()
             val swaps = ledger.all()
             var swap: SwapResult? = null
+            var dels: DeleteResult? = null
             val r = Smb(ps.target(settings.pc), { SettingsStore.settings.value.uploadLimitBytes }).use { smb ->
+                // Two-way deletes first, so a file deleted on one side isn't copied back from the other.
+                if (ps.syncDeletes) {
+                    SyncStatus.set(PHOTOS_ID, Progress("Checking for deleted files…"))
+                    dels = DeleteSync(
+                        java.io.File(ps.phoneFolder), smb, PairStore.stateFile(PHOTOS_ID), deletedTrash(), logger::add,
+                        { isStopped }, keepMs = ps.deletedKeepDays * 86_400_000L,
+                        allowMany = inputData.getBoolean("allowDeletes", false),
+                        swapped = { rel, size, mtime -> swaps[rel]?.let { it.copySize == size && it.copyMtime == mtime } ?: false },
+                        scanned = { f -> scan(f.path) },
+                    ).run()
+                    SettingsStore.update { it.copy(photos = it.photos.copy(heldDeletes = dels!!.held)) }
+                }
                 val backup = PhotoBackup(java.io.File(ps.phoneFolder), smb, PairStore.stateFile(PHOTOS_ID), logger::add, { p ->
                     SyncStatus.set(PHOTOS_ID, p)
                     val now = System.currentTimeMillis()
@@ -293,7 +307,9 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             val freedTrash = swapTrash().empty(System.currentTimeMillis(), SettingsStore.settings.value.photos.trashHours * 3_600_000L)
             if (freedTrash > 0) logger.add(LogType.INFO, "Emptied ${fmtBytes(freedTrash)} from the app's trash")
             ok = r.errors.isEmpty()
-            msg = r.summary() + (swap?.takeIf { it.swapped > 0 }?.let { " · " + it.summary() } ?: "")
+            msg = r.summary() + (swap?.takeIf { it.swapped > 0 }?.let { " · " + it.summary() } ?: "") +
+                (dels?.summary()?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: "")
+            if ((dels?.errors?.size ?: 0) > 0) ok = false
             // New files on the PC, or copies the phone has now (the PC deletes those): tell it straight away.
             val alreadyAsked = r.sent > 0 && SettingsStore.settings.value.photos.freeSpace
             val p = SettingsStore.settings.value.photos

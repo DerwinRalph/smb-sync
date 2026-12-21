@@ -613,6 +613,8 @@ private fun PhotoBackupSettings() {
     var pickPhone by remember { mutableStateOf(false) }
     var pickPc by remember { mutableStateOf(false) }
     var confirmRecheck by remember { mutableStateOf(false) }
+    var askDeletes by remember { mutableStateOf(false) }
+    var confirmHeld by remember { mutableStateOf(false) }
     fun save(f: (PhotoSettings) -> PhotoSettings) {
         SettingsStore.update { it.copy(photos = f(it.photos)) }
         Scheduler.applyPhotos(ctx, SettingsStore.settings.value.photos)
@@ -626,15 +628,41 @@ private fun PhotoBackupSettings() {
     SettingsHeader("Photo backup")
     SettingRow("Phone folder", ps.phoneFolder.removePrefix(storageRoot).trim('/').ifEmpty { "whole phone" }) { pickPhone = true }
     SettingRow("PC folder", pcFolderLabel(settings.pc, ps), enabled = pcReady) { pickPc = true }
-    ChoiceRow("Check for new files", "Every " + fmtInterval(ps.intervalMin), PHOTO_INTERVALS.map { "Every " + fmtInterval(it) }) { i ->
+    ChoiceRow("Back up every", fmtInterval(ps.intervalMin), PHOTO_INTERVALS.map { fmtInterval(it) }) { i ->
         save { it.copy(intervalMin = PHOTO_INTERVALS[i]) }
     }
     SwitchRow("Only on Wi-Fi", checked = ps.wifiOnly) { v -> save { it.copy(wifiOnly = v) } }
     SwitchRow("Only while charging", checked = ps.chargingOnly) { v -> save { it.copy(chargingOnly = v) } }
-    ChoiceRow("Recheck all files with the PC", recheckLabel(ps.recheckDays), RECHECK_DAYS.map(::recheckLabel)) { i ->
-        save { it.copy(recheckDays = RECHECK_DAYS[i]) }
+    // With deletions synced, a file missing on the PC means "deleted", so it is never copied back.
+    if (!ps.syncDeletes) {
+        ChoiceRow("Recheck all files with the PC", recheckLabel(ps.recheckDays), RECHECK_DAYS.map(::recheckLabel)) { i ->
+            save { it.copy(recheckDays = RECHECK_DAYS[i]) }
+        }
+        SettingRow("Recheck now", "Compares every file with the PC") { confirmRecheck = true }
     }
-    SettingRow("Recheck now", "Compares every file with the PC") { confirmRecheck = true }
+    SwitchRow("Sync deletions", "Delete on one side, deleted on the other", checked = ps.syncDeletes) { v ->
+        if (v) askDeletes = true else save { it.copy(syncDeletes = false, heldDeletes = 0) }
+    }
+    if (ps.syncDeletes) {
+        ChoiceRow("Keep deleted files for", deletedKeepLabel(ps.deletedKeepDays), DELETED_KEEP_DAYS.map(::deletedKeepLabel)) { i ->
+            save { it.copy(deletedKeepDays = DELETED_KEEP_DAYS[i]) }
+        }
+        if (ps.heldDeletes > 0) SettingRow("Delete ${ps.heldDeletes} files", "Held: too many at once. Tap to delete them") { confirmHeld = true }
+    }
+    if (askDeletes) AlertDialog(
+        onDismissRequest = { askDeletes = false },
+        title = { Text("Sync deletions?") },
+        text = { Text("Deleting a photo or video on the phone deletes it on the PC, and the other way round. Deleted files stay in a trash on each side for ${deletedKeepLabel(ps.deletedKeepDays)}.") },
+        confirmButton = { TextButton(onClick = { askDeletes = false; save { it.copy(syncDeletes = true) } }) { Text("Turn on") } },
+        dismissButton = { TextButton(onClick = { askDeletes = false }) { Text("Cancel") } },
+    )
+    if (confirmHeld) AlertDialog(
+        onDismissRequest = { confirmHeld = false },
+        title = { Text("Delete ${ps.heldDeletes} files?") },
+        text = { Text("These were deleted on one side. They'll be moved to the trash on the other side.") },
+        confirmButton = { TextButton(onClick = { confirmHeld = false; Scheduler.syncNow(ctx, PHOTOS_ID, allowDeletes = true) }) { Text("Delete") } },
+        dismissButton = { TextButton(onClick = { confirmHeld = false }) { Text("Cancel") } },
+    )
 
     if (pickPhone) FolderPicker(
         "Back up from this phone folder",

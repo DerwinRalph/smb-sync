@@ -40,6 +40,8 @@ interface Remote : Closeable {
     fun upload(rel: String, input: InputStream, mtime: Long, onBytes: (Long) -> Unit, stopped: () -> Boolean)
     fun deleteFile(rel: String)
     fun deleteEmptyDir(rel: String)
+    /** Renames [from] to [to] (both inside the base folder); fails if [to] exists. */
+    fun move(from: String, to: String): Unit = throw UnsupportedOperationException("move")
 }
 
 /**
@@ -197,6 +199,12 @@ class Smb(
 
     override fun deleteFile(rel: String) = share.rm(full(rel))
     override fun deleteEmptyDir(rel: String) = share.rmdir(full(rel), false)
+    override fun move(from: String, to: String) {
+        share.openFile(
+            full(from), EnumSet.of(AccessMask.DELETE, AccessMask.GENERIC_READ), null,
+            SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, null
+        ).use { it.rename(full(to), false) }
+    }
 
     private fun copy(input: InputStream, out: OutputStream, onBytes: (Long) -> Unit, stopped: () -> Boolean, limit: Long) {
         val throttle = Throttle(limit)

@@ -280,6 +280,11 @@ data class PhotoSettings(
     val trashHours: Int = 2,
     /** Stop was tapped: the PC stops shrinking (and stays stopped) until Resume. */
     val shrinkPaused: Boolean = false,
+    /** Two-way deletes: a file deleted on one side is deleted on the other (kept in a trash for [deletedKeepDays]). */
+    val syncDeletes: Boolean = false,
+    val deletedKeepDays: Int = 30,
+    /** Deletions held back because they were many at once; the user confirms them in Settings. */
+    val heldDeletes: Int = 0,
 ) {
     /** The PC side of a photo backup, shaped like a folder pair so [Smb] can use it. */
     fun target(pc: SavedPc) = pc.asPair().copy(remotePath = pcFolder)
@@ -289,6 +294,10 @@ val PHOTO_INTERVALS = listOf(15L, 30L, 60L, 360L, 1440L)
 val RECHECK_DAYS = listOf(0, 1, 3, 7, 10, 30)
 val SWAP_AFTER_DAYS = listOf(0, 7, 30, 90)
 val TRASH_HOURS = listOf(0, 2, 24, 168, 720)
+val DELETED_KEEP_DAYS = listOf(1, 7, 30, 90)
+fun deletedKeepLabel(d: Int) = if (d == 1) "1 day" else "$d days"
+/** The phone's trash for files deleted because they were deleted on the PC. */
+fun deletedTrash() = SwapTrash(File(android.os.Environment.getExternalStorageDirectory(), ".SMBSyncTrash/Deleted"))
 fun swapAfterLabel(d: Int) = if (d == 0) "Any age" else "When older than $d days"
 fun trashLabel(h: Int) = when (h) { 0 -> "Delete right away"; 2 -> "2 hours"; 24 -> "1 day"; 168 -> "7 days"; else -> "${h / 24} days" }
 
@@ -342,6 +351,8 @@ object SettingsStore {
                             hdrMode = j.optString("hdrMode", "keep"), shrinkSlowMo = j.optBoolean("shrinkSlowMo", false),
                             quality = j.optString("quality", "balanced"), minSavingPercent = j.optInt("minSavingPercent", 20),
                             freeSpace = j.optBoolean("freeSpace", false), swapAfterDays = j.optInt("swapAfterDays", 30),
+                            syncDeletes = j.optBoolean("syncDeletes", false), deletedKeepDays = j.optInt("deletedKeepDays", 30),
+                            heldDeletes = j.optInt("heldDeletes", 0),
                             trashHours = j.optInt("trashHours", 2), shrinkPaused = j.optBoolean("shrinkPaused", false),
                         )
                     } ?: PhotoSettings(),
@@ -370,7 +381,8 @@ object SettingsStore {
                 put("recheckDays", p.recheckDays); put("lastRecheck", p.lastRecheck)
                 put("minSizeMb", p.minSizeMb); put("aboveP", p.aboveP); put("targetP", p.targetP); put("hdrMode", p.hdrMode)
                 put("shrinkSlowMo", p.shrinkSlowMo); put("quality", p.quality); put("minSavingPercent", p.minSavingPercent)
-                put("freeSpace", p.freeSpace); put("swapAfterDays", p.swapAfterDays); put("trashHours", p.trashHours)
+                put("freeSpace", p.freeSpace); put("swapAfterDays", p.swapAfterDays); put("syncDeletes", p.syncDeletes)
+                put("deletedKeepDays", p.deletedKeepDays); put("heldDeletes", p.heldDeletes); put("trashHours", p.trashHours)
                 put("shrinkPaused", p.shrinkPaused)
             })
         }
