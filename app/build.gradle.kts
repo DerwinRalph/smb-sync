@@ -13,23 +13,42 @@ android {
         applicationId = "com.example.smbsync"
         minSdk = 30
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         manifestPlaceholders["appLabel"] = "SMB Sync"
+    }
+
+    // One stable key for every build, so updates always install over the app (a lost key forces an
+    // uninstall). Its path is in local.properties ("smbsync.keystore"), outside the repo; it is a standard
+    // debug-style keystore, so the passwords are the well-known defaults.
+    val keystore = rootProject.file("local.properties").takeIf { it.exists() }?.readLines()
+        ?.firstOrNull { it.startsWith("smbsync.keystore=") }?.substringAfter("=")?.replace("\\:", ":")?.let(::file)
+        ?.takeIf { it.exists() }
+    if (keystore != null) {
+        signingConfigs {
+            create("stable") {
+                storeFile = keystore
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
     }
 
     buildTypes {
         // `gradlew assembleDebug -PtestApp` builds a separate "SMB Sync (test)" app that installs next to the
         // real one, so new versions can be tried on a phone without touching the installed app or its pairs.
         debug {
+            if (keystore != null) signingConfig = signingConfigs.getByName("stable")
             if (project.hasProperty("testApp")) {
                 applicationIdSuffix = ".test"
                 manifestPlaceholders["appLabel"] = "SMB Sync (test)"
             }
         }
         release {
+            if (keystore != null) signingConfig = signingConfigs.getByName("stable")
             optimization {
                 enable = false
             }
