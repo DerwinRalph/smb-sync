@@ -594,8 +594,23 @@ pub fn run_once(ctx: &mut Ctx, dry_run: bool) -> Result<Summary, String> {
     let now = now_ms();
     ctx.set_totals(totals(&done));
     ctx.live(|s| s.state = "scanning".into());
+    // Videos the phone has swapped for their copies: the copy is on the phone now, so it is removed here
+    // and never made again (even if the settings change).
+    let swapped = read_swapped(&ctx.src);
+    if !dry_run {
+        for rel in &swapped {
+            let copy = ctx.out.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if copy.is_file() {
+                remove_in_output(&ctx.out, &copy);
+                (ctx.log)(&format!("removed copy {rel} (now on the phone)"));
+            }
+        }
+    }
     let mut todo = Vec::new();
     for f in find_videos(&ctx.src) {
+        if swapped.contains(&f.rel) {
+            continue;
+        }
         if let Some(e) = done.get(&f.rel) {
             if e.src_size == f.size && e.src_mtime == f.mtime && e.key == ctx.settings.key() {
                 continue; // already handled this exact version with these settings
@@ -1712,6 +1727,20 @@ pub fn watch_for_requests(
         let _ = w.watch(share, notify::RecursiveMode::NonRecursive);
     }
     Ok((w, rx))
+}
+
+/// The videos a phone has swapped for their small copies, from `<backup>\.smbsync\swapped.tsv`
+/// (one "rel<TAB>copy size" line each, written by the phone).
+pub fn read_swapped(src: &Path) -> std::collections::HashSet<String> {
+    fs::read_to_string(src.join(APP_DIR).join("swapped.tsv"))
+        .map(|t| {
+            t.lines()
+                .filter_map(|l| l.split('\t').next())
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty() && !r.split('/').any(|p| p == ".."))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The note a phone leaves at the top of a shared folder after a backup: its first line is the backup

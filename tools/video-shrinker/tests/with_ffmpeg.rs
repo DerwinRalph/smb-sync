@@ -161,6 +161,14 @@ fn full_pass_on_generated_videos() {
     assert_eq!(load_manifest(&manifest_path(&state_dir))["Camera/hdr.mp4"].key, new.key());
     assert_eq!(snapshot_originals(&s), before); // still untouched
 
+    // The phone swapped 4k.mp4 in: its copy is removed and never made again, even with new settings.
+    fs::write(s.join(".smbsync").join("swapped.tsv"), "Camera/4k.mp4\t123\n").unwrap();
+    let after_swap = ShrinkSettings { target: 1440, ..ShrinkSettings::default() };
+    run_once(&mut Ctx { cfg: &cfg, src: s.clone(), out: o.clone(), log: &mut log, stop: &stop, state: state_dir.clone(), status: lay.status.clone(), settings: after_swap, live: None }, false).unwrap();
+    assert!(!o.join("Camera").join("4k.mp4").exists());
+    assert!(o.join("Camera").join("hdr.mp4").exists());
+    assert_eq!(snapshot_originals(&s), before);
+
     // A second copy of the program can't run on the same folder.
     let l = lock(&state_dir).unwrap();
     assert!(lock(&state_dir).is_err());

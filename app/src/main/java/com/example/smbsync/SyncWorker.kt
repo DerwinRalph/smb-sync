@@ -248,8 +248,11 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             }
             if (!android.os.Environment.isExternalStorageManager())
                 throw SyncAbort("\"All files access\" permission is not granted")
+            val ledger = PairStore.swapLedger()
+            val swaps = ledger.all()
+            var swap: SwapResult? = null
             val r = Smb(ps.target(settings.pc), { SettingsStore.settings.value.uploadLimitBytes }).use { smb ->
-                PhotoBackup(java.io.File(ps.phoneFolder), smb, PairStore.stateFile(PHOTOS_ID), logger::add, { p ->
+                val backup = PhotoBackup(java.io.File(ps.phoneFolder), smb, PairStore.stateFile(PHOTOS_ID), logger::add, { p ->
                     SyncStatus.set(PHOTOS_ID, p)
                     val now = System.currentTimeMillis()
                     if (foreground && now - lastNotify > 1000) {
@@ -262,12 +265,32 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                         } catch (_: Exception) {
                         }
                     }
-                }, { isStopped }, marker = markerJson(ps)).run()
+                }, { isStopped }, marker = markerJson(ps), swapped = { rel, size, mtime ->
+                    swaps[rel]?.let { it.copySize == size && it.copyMtime == mtime } ?: false
+                }).run()
+                // Free up space: swap old videos for the PC's small copies (only after the user confirmed it).
+                val cur = SettingsStore.settings.value.photos
+                if (cur.freeSpace && cur.shrinkVideos) {
+                    swap = VideoSwap(
+                        java.io.File(cur.phoneFolder), smb, ledger, swapTrash(), logger::add,
+                        { p -> SyncStatus.set(PHOTOS_ID, p) }, { isStopped }, minAgeDays = cur.swapAfterDays,
+                        scanned = { f -> scan(f.path) },
+                    ).run()
+                    // Tell the PC which copies are on the phone now, so it can delete them.
+                    if (swap!!.swapped > 0) {
+                        val list = ledger.forPc().toByteArray()
+                        smb.upload("$APP_DIR/swapped.tsv", list.inputStream(), System.currentTimeMillis(), {}, { false })
+                    }
+                }
+                backup
             }
+            // Replaced originals leave the trash after the chosen time.
+            val freedTrash = swapTrash().empty(System.currentTimeMillis(), SettingsStore.settings.value.photos.trashHours * 3_600_000L)
+            if (freedTrash > 0) logger.add(LogType.INFO, "Emptied ${fmtBytes(freedTrash)} from the app's trash")
             ok = r.errors.isEmpty()
-            msg = r.summary()
-            // New files on the PC: tell the video shrinker straight away instead of it checking on a timer.
-            if (r.sent > 0 && SettingsStore.settings.value.photos.shrinkVideos) {
+            msg = r.summary() + (swap?.takeIf { it.swapped > 0 }?.let { " · " + it.summary() } ?: "")
+            // New files on the PC, or copies to delete: tell the video shrinker straight away.
+            if ((r.sent > 0 || (swap?.swapped ?: 0) > 0) && SettingsStore.settings.value.photos.shrinkVideos) {
                 try {
                     Smb(settings.pc.asPair()).use { root ->
                         root.connect()

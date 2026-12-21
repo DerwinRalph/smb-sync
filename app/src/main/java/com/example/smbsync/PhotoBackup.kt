@@ -102,6 +102,8 @@ class PhotoBackup(
     private val minAgeMs: Long = 15_000,
     /** Contents of the marker file left in the PC folder; null = don't write one (tests). */
     private val marker: String? = null,
+    /** True for a phone file that is a small copy this phone swapped in: its original is already on the PC. */
+    private val swapped: (rel: String, size: Long, mtime: Long) -> Boolean = { _, _, _ -> false },
 ) {
     private class Done(val size: Long, val mtime: Long)
 
@@ -152,7 +154,7 @@ class PhotoBackup(
         val cutoff = now() - minAgeMs
         val todo = phoneFiles().filter { (rel, size, mtime) ->
             val d = done[rel]
-            !(d != null && d.size == size && d.mtime == mtime) && mtime <= cutoff
+            !(d != null && d.size == size && d.mtime == mtime) && mtime <= cutoff && !swapped(rel, size, mtime)
         }
         if (todo.isEmpty()) return emptyList()
 

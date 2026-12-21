@@ -403,6 +403,7 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
                         }
                         // Shown only while the PC is shrinking; found through this backup's .smbsync folder.
                         if (ps.shrinkVideos) ShrinkerPanel(target, active = visible)
+                        if (ps.shrinkVideos) FreeUpSpace(ps, target)
                     }
 
                 }
@@ -455,6 +456,120 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
                 else TextButton(onClick = close) { Text("Close") }
             },
             dismissButton = { if (turningOn) TextButton(onClick = close) { Text("Cancel") } },
+        )
+    }
+}
+
+/**
+ * Third switch: swap old videos for the PC's small copies. Turning it on shows exactly what would be swapped
+ * and how much it frees, and does nothing until confirmed. Shows what has been freed and the trash.
+ */
+@Composable
+private fun FreeUpSpace(ps: PhotoSettings, target: SyncPair) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var checking by remember { mutableStateOf(false) }
+    var plan by remember { mutableStateOf<Result<List<SwapItem>>?>(null) }
+    var refresh by remember { mutableStateOf(0) }
+    val swaps = remember(refresh, ps.freeSpace) { PairStore.swapLedger().all().values }
+    val trashBytes = remember(refresh, ps.freeSpace) { swapTrash().size() }
+    val small = MaterialTheme.typography.bodySmall
+    val dim = MaterialTheme.colorScheme.onSurfaceVariant
+    fun set(on: Boolean) {
+        SettingsStore.update { it.copy(photos = it.photos.copy(freeSpace = on)) }
+    }
+
+    HorizontalDivider(Modifier.padding(vertical = 12.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Free up space", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Swap " + (if (ps.swapAfterDays == 0) "videos" else "videos older than ${ps.swapAfterDays} days") + " for the copies",
+                style = small, color = dim,
+            )
+        }
+        if (checking) {
+            CircularProgressIndicator(Modifier.height(20.dp).width(20.dp), strokeWidth = 2.dp)
+            Spacer(Modifier.width(12.dp))
+        }
+        Switch(ps.freeSpace, { on ->
+            if (!on) set(false)
+            else {
+                checking = true
+                scope.launch {
+                    plan = withContext(Dispatchers.IO) {
+                        runCatching {
+                            Smb(target).use { smb ->
+                                VideoSwap(File(ps.phoneFolder), smb, PairStore.swapLedger(), swapTrash(), minAgeDays = ps.swapAfterDays).plan()
+                            }
+                        }
+                    }
+                    checking = false
+                }
+            }
+        }, enabled = !checking)
+    }
+    if (swaps.isNotEmpty()) {
+        Spacer(Modifier.height(6.dp))
+        val freed = swaps.sumOf { it.origSize - it.copySize }
+        Text("${swaps.size} video${if (swaps.size == 1) "" else "s"} made smaller · ${fmtBytes(freed)} freed", style = MaterialTheme.typography.bodyMedium)
+    }
+    if (trashBytes > 0) Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            "Originals in trash: ${fmtBytes(trashBytes)}" + if (ps.trashHours > 0) " · deleted after ${trashLabel(ps.trashHours)}" else "",
+            Modifier.weight(1f), style = small, color = dim,
+        )
+        TextButton(onClick = {
+            scope.launch {
+                withContext(Dispatchers.IO) { swapTrash().empty(System.currentTimeMillis(), 0) }
+                refresh++
+            }
+        }) { Text("Empty now") }
+    }
+
+    plan?.let { res ->
+        val items = res.getOrNull()
+        val close = { plan = null }
+        AlertDialog(
+            onDismissRequest = close,
+            title = { Text("Free up space?") },
+            text = {
+                Column {
+                    when {
+                        items == null -> Text(friendlyError(res.exceptionOrNull()!!), color = MaterialTheme.colorScheme.error)
+                        items.isEmpty() -> Text(
+                            "Nothing to swap yet: no videos " + (if (ps.swapAfterDays > 0) "older than ${ps.swapAfterDays} days " else "") +
+                                "have a copy on the PC. Turn it on and it happens by itself as copies are made.",
+                        )
+                        else -> {
+                            Text("${items.size} video${if (items.size == 1) "" else "s"} will be swapped for their copies, freeing ${fmtBytes(items.sumOf { it.saves })}.")
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                "Full-quality originals stay on the PC. Each video is checked byte for byte first; the phone's " +
+                                    "originals are kept in the app's trash: ${trashLabel(ps.trashHours).lowercase()}.",
+                                style = small, color = dim,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            LazyColumn(Modifier.heightIn(max = 280.dp)) {
+                                items(items, key = { it.rel }) { v ->
+                                    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+                                        Text(v.rel.substringAfterLast('/'), Modifier.weight(1f), style = small, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                                        Text("${fmtBytes(v.size)} → ${fmtBytes(v.copySize)}", style = small, color = dim)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (items != null) TextButton(onClick = {
+                    set(true)
+                    Scheduler.syncNow(ctx, PHOTOS_ID)
+                    close()
+                }) { Text(if (items.isEmpty()) "Turn on" else "Free up ${fmtBytes(items.sumOf { it.saves })}") }
+            },
+            dismissButton = { TextButton(onClick = close) { Text("Cancel") } },
         )
     }
 }
@@ -666,6 +781,36 @@ private fun SwitchRow(title: String, value: String? = null, checked: Boolean, on
     SettingRow(title, value, trailing = { Switch(checked, onChange) }) { onChange(!checked) }
 }
 
+/** "Free up space" settings: which videos are swapped and how long replaced originals stay in the trash. */
+@Composable
+private fun FreeSpaceSettings() {
+    val scope = rememberCoroutineScope()
+    val settings by SettingsStore.settings.collectAsState()
+    val ps = settings.photos
+    var confirm by remember { mutableStateOf(false) }
+    var trashBytes by remember { mutableStateOf(swapTrash().size()) }
+    fun set(f: (PhotoSettings) -> PhotoSettings) = SettingsStore.update { it.copy(photos = f(it.photos)) }
+    SettingsHeader("Free up space")
+    ChoiceRow("Swap videos", swapAfterLabel(ps.swapAfterDays), SWAP_AFTER_DAYS.map(::swapAfterLabel)) { i -> set { it.copy(swapAfterDays = SWAP_AFTER_DAYS[i]) } }
+    ChoiceRow("Keep replaced originals in trash", trashLabel(ps.trashHours), TRASH_HOURS.map(::trashLabel)) { i -> set { it.copy(trashHours = TRASH_HOURS[i]) } }
+    SettingRow("Empty trash now", if (trashBytes > 0) fmtBytes(trashBytes) + " in trash" else "Trash is empty", enabled = trashBytes > 0) { confirm = true }
+    if (confirm) AlertDialog(
+        onDismissRequest = { confirm = false },
+        title = { Text("Empty trash?") },
+        text = { Text("Deletes the phone's replaced originals for good (${fmtBytes(trashBytes)}). The full-quality versions stay on the PC.") },
+        confirmButton = {
+            TextButton(onClick = {
+                confirm = false
+                scope.launch {
+                    withContext(Dispatchers.IO) { swapTrash().empty(System.currentTimeMillis(), 0) }
+                    trashBytes = swapTrash().size()
+                }
+            }) { Text("Empty trash") }
+        },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
+    )
+}
+
 /** "Phone folder   DCIM   Change" */
 @Composable
 private fun FolderLine(label: String, value: String, enabled: Boolean = true, onChange: () -> Unit) {
@@ -739,6 +884,7 @@ private fun SettingsScreen(onAllLogs: () -> Unit) {
 
             PhotoBackupSettings()
             ShrinkSettingsSection()
+            FreeSpaceSettings()
 
             SettingsHeader("Speed limit")
             ChoiceRow("Upload (to PC)", speedLimitLabel(settings.uploadLimitKb), SPEED_LIMITS_KB.map(::speedLimitLabel)) { i ->

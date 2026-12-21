@@ -266,6 +266,19 @@ class PhotoBackupTest {
     }
 
     @Test
+    fun swappedSmallCopy_isNotUploadedAgain_evenAfterRecheck() {
+        write(phone, "Camera/VID.mp4", "BIG ORIGINAL")
+        backup()
+        write(phone, "Camera/VID.mp4", "small", old) // the phone swapped in the 1080p copy
+        state.delete() // a recheck forgets the backup memory
+        val swapped = { rel: String, size: Long, _: Long -> rel == "Camera/VID.mp4" && size == 5L }
+        val r = PhotoBackup(phone, pc, state, now = { clock }, swapped = swapped).run()
+        assertEquals(0, r.sent)
+        assertEquals(listOf("Camera/VID.mp4"), pcFiles())
+        assertEquals("BIG ORIGINAL", File(pcDir, "Camera/VID.mp4").readText())
+    }
+
+    @Test
     fun appFolderOnPc_isNotTreatedAsPhotos() {
         write(pcDir, ".smbsync/1080p/Camera/VID.mp4", "copy made by the PC")
         write(phone, "Camera/VID.mp4", "original")

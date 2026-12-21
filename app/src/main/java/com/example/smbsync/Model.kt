@@ -182,6 +182,8 @@ object PairStore {
 
     fun get(id: String) = pairs.value.firstOrNull { it.id == id }
     fun stateFile(id: String) = File(dir, "state_$id.tsv")
+    /** Videos this phone swapped for the PC's small copies (never cleared by a recheck). */
+    fun swapLedger() = SwapLedger(File(dir, "swapped_photos.tsv"))
     fun logFile(id: String) = File(dir, "log_$id.txt")
 
     @Synchronized
@@ -270,6 +272,12 @@ data class PhotoSettings(
     /** "smaller", "balanced" or "higher". */
     val quality: String = "balanced",
     val minSavingPercent: Int = 20,
+    /** Third switch: swap the phone's videos for the PC's small copies. Off until the user confirms a preview. */
+    val freeSpace: Boolean = false,
+    /** Only videos older than this many days are swapped. */
+    val swapAfterDays: Int = 30,
+    /** How long replaced originals stay in the app's trash (0 = deleted right away). */
+    val trashHours: Int = 2,
 ) {
     /** The PC side of a photo backup, shaped like a folder pair so [Smb] can use it. */
     fun target(pc: SavedPc) = pc.asPair().copy(remotePath = pcFolder)
@@ -277,6 +285,13 @@ data class PhotoSettings(
 
 val PHOTO_INTERVALS = listOf(15L, 30L, 60L, 360L, 1440L)
 val RECHECK_DAYS = listOf(0, 1, 3, 7, 10, 30)
+val SWAP_AFTER_DAYS = listOf(0, 7, 30, 90)
+val TRASH_HOURS = listOf(0, 2, 24, 168, 720)
+fun swapAfterLabel(d: Int) = if (d == 0) "Any age" else "Older than $d days"
+fun trashLabel(h: Int) = when (h) { 0 -> "Delete right away"; 2 -> "2 hours"; 24 -> "1 day"; 168 -> "7 days"; else -> "${h / 24} days" }
+
+/** The app's trash for replaced originals: hidden, on the same storage as the photos (instant moves). */
+fun swapTrash() = SwapTrash(File(android.os.Environment.getExternalStorageDirectory(), ".SMBSyncTrash"))
 fun recheckLabel(days: Int) = when (days) { 0 -> "Never"; 1 -> "Every day"; else -> "Every $days days" }
 
 data class AppSettings(
@@ -324,6 +339,8 @@ object SettingsStore {
                             minSizeMb = j.optInt("minSizeMb", 0), aboveP = j.optInt("aboveP", 0), targetP = j.optInt("targetP", 1080),
                             hdrMode = j.optString("hdrMode", "keep"), shrinkSlowMo = j.optBoolean("shrinkSlowMo", false),
                             quality = j.optString("quality", "balanced"), minSavingPercent = j.optInt("minSavingPercent", 20),
+                            freeSpace = j.optBoolean("freeSpace", false), swapAfterDays = j.optInt("swapAfterDays", 30),
+                            trashHours = j.optInt("trashHours", 2),
                         )
                     } ?: PhotoSettings(),
                 )
@@ -351,6 +368,7 @@ object SettingsStore {
                 put("recheckDays", p.recheckDays); put("lastRecheck", p.lastRecheck)
                 put("minSizeMb", p.minSizeMb); put("aboveP", p.aboveP); put("targetP", p.targetP); put("hdrMode", p.hdrMode)
                 put("shrinkSlowMo", p.shrinkSlowMo); put("quality", p.quality); put("minSavingPercent", p.minSavingPercent)
+                put("freeSpace", p.freeSpace); put("swapAfterDays", p.swapAfterDays); put("trashHours", p.trashHours)
             })
         }
         val target = file ?: return
