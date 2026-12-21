@@ -69,6 +69,22 @@ fn main() {
 
     // Double-clicked.
     let cfg = default_config();
+    // Double-clicking a different (e.g. newer) copy than the installed one offers to update it.
+    let me = std::env::current_exe().ok().and_then(|p| std::fs::canonicalize(p).ok());
+    let installed = std::fs::canonicalize(install_dir().join(EXE_NAME)).ok();
+    if is_installed() && me.is_some() && me != installed {
+        let same = match (&me, &installed) {
+            (Some(a), Some(b)) => std::fs::read(a).ok() == std::fs::read(b).ok(),
+            _ => false,
+        };
+        if !same && ui::ask("The video shrinker is already installed.\n\nUpdate it to this version? Its copies and progress are kept.") {
+            match install(&cfg) {
+                Ok(_) => ui::info(&format!("Updated and restarted.\n\n{}", watching_text(&cfg))),
+                Err(e) => ui::error(&e),
+            }
+            return;
+        }
+    }
     if is_installed() {
         let mut state = "is installed and running".to_string();
         if !other_running() {
