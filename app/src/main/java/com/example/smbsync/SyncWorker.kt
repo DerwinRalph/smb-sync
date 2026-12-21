@@ -271,6 +271,11 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                 // Free up space: swap old videos for the PC's small copies (only after the user confirmed it).
                 val cur = SettingsStore.settings.value.photos
                 if (cur.freeSpace && cur.shrinkVideos) {
+                    // Videos just arrived: ask the PC to shrink them and wait, so one run does both.
+                    if (backup.sent > 0) {
+                        askPcToShrink(settings, ps, logger)
+                        waitForShrinker(smb, logger)
+                    }
                     swap = VideoSwap(
                         java.io.File(cur.phoneFolder), smb, ledger, swapTrash(), logger::add,
                         { p -> SyncStatus.set(PHOTOS_ID, p) }, { isStopped }, minAgeDays = cur.swapAfterDays,
@@ -289,16 +294,10 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             if (freedTrash > 0) logger.add(LogType.INFO, "Emptied ${fmtBytes(freedTrash)} from the app's trash")
             ok = r.errors.isEmpty()
             msg = r.summary() + (swap?.takeIf { it.swapped > 0 }?.let { " · " + it.summary() } ?: "")
-            // New files on the PC, or copies to delete: tell the video shrinker straight away.
-            if ((r.sent > 0 || (swap?.swapped ?: 0) > 0) && SettingsStore.settings.value.photos.shrinkVideos) {
-                try {
-                    Smb(settings.pc.asPair()).use { root ->
-                        root.connect()
-                        requestShrink(root, ps.pcFolder, System.currentTimeMillis())
-                    }
-                } catch (e: Exception) {
-                    logger.add(LogType.INFO, "Couldn't ask the PC to shrink videos: ${friendlyError(e)}")
-                }
+            // New files on the PC, or copies the phone has now (the PC deletes those): tell it straight away.
+            val alreadyAsked = r.sent > 0 && SettingsStore.settings.value.photos.freeSpace
+            if (((r.sent > 0 && !alreadyAsked) || (swap?.swapped ?: 0) > 0) && SettingsStore.settings.value.photos.shrinkVideos) {
+                askPcToShrink(settings, ps, logger)
             }
         } catch (e: SyncAbort) {
             ok = false
@@ -326,6 +325,61 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                 )
             } catch (_: Exception) {
             }
+        }
+    }
+
+    private fun askPcToShrink(settings: AppSettings, ps: PhotoSettings, logger: SyncLog) {
+        try {
+            Smb(settings.pc.asPair()).use { root ->
+                root.connect()
+                requestShrink(root, ps.pcFolder, System.currentTimeMillis())
+            }
+        } catch (e: Exception) {
+            logger.add(LogType.INFO, "Couldn't ask the PC to shrink videos: ${friendlyError(e)}")
+        }
+    }
+
+    /**
+     * Waits until the PC video shrinker has finished with the videos just backed up, showing its progress on
+     * the backup card. Gives up after 30 s if it never starts (PC app not installed or not running), if its
+     * status goes quiet for a minute, or after 2 hours.
+     */
+    private fun waitForShrinker(smb: Smb, logger: SyncLog) {
+        fun read(): ShrinkerStatus? = try {
+            val buf = java.io.ByteArrayOutputStream()
+            smb.download(SHRINKER_STATUS, buf, {}, { isStopped })
+            ShrinkerStatus.parse(buf.toString(Charsets.UTF_8.name()))
+        } catch (_: Exception) {
+            null
+        }
+        val first = read()?.updated ?: -1L
+        val start = System.currentTimeMillis()
+        var seenWork = false
+        var lastSeen = start
+        SyncStatus.set(PHOTOS_ID, Progress("Waiting for the PC to shrink the new videos…"))
+        while (!isStopped) {
+            Thread.sleep(2000)
+            val now = System.currentTimeMillis()
+            val s = read()
+            if (s != null && s.working) {
+                if (s.updated != first) lastSeen = now
+                seenWork = true
+                val total = s.passTotal.coerceAtLeast(1)
+                SyncStatus.set(PHOTOS_ID, Progress(
+                    "PC shrinking ${(s.passDone + 1).coerceAtMost(total)} of $total  ${s.file.substringAfterLast('/')}",
+                    index = s.passDone + 1, count = total,
+                ))
+                if (now - lastSeen > 60_000) {
+                    logger.add(LogType.INFO, "The PC stopped reporting; freeing up what is ready")
+                    return
+                }
+            } else if (s != null && s.state == "idle" && (seenWork || s.updated != first)) {
+                return // that pass is done
+            } else if (!seenWork && now - start > 30_000) {
+                logger.add(LogType.INFO, "The PC didn't start shrinking; freeing up what is ready")
+                return
+            }
+            if (now - start > 2 * 3_600_000L) return
         }
     }
 
