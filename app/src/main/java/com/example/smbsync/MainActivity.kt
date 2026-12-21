@@ -253,14 +253,10 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
     val on = ps.auto && ps.configured
     val target = ps.target(settings.pc)
     val storageRoot = remember { Environment.getExternalStorageDirectory().absolutePath }
-    var pickPhone by remember { mutableStateOf(false) }
-    var pickPc by remember { mutableStateOf(false) }
-    var more by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     // A preview shown either before turning on for the first time (turningOn) or from the Preview button.
     var preview by remember { mutableStateOf<Result<List<BackupItem>>?>(null) }
     var turningOn by remember { mutableStateOf(false) }
-    var confirmForget by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf<String?>(null) }
     val dim = MaterialTheme.colorScheme.onSurfaceVariant
     val small = MaterialTheme.typography.bodySmall
@@ -327,12 +323,6 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
         tellPc()
     }
 
-    fun changeFolders(phone: String? = null, pcFolder: String? = null) {
-        // The "already backed up" memory belongs to one pair of folders.
-        PairStore.resetState(PHOTOS_ID)
-        save { it.copy(phoneFolder = phone ?: it.phoneFolder, pcFolder = pcFolder ?: it.pcFolder) }
-    }
-
     Scaffold(topBar = {
         TopAppBar(title = { Text("Photos") }, actions = { TextButton(onClick = openLog) { Text("Log") } })
     }) { pad ->
@@ -370,13 +360,11 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
                         Switch(on, { if (it) turnOn() else turnOff() }, enabled = pcReady && hasStorage && !busy)
                     }
                     Spacer(Modifier.height(12.dp))
-                    FolderLine("Phone folder", ps.phoneFolder.removePrefix(storageRoot).trim('/').ifEmpty { "whole phone" }) { pickPhone = true }
-                    FolderLine(
-                        "PC folder",
-                        "\\\\" + settings.pc.host + "\\" + cleanShare(settings.pc.share) +
-                            (if (ps.pcFolder.isBlank()) "" else "\\" + ps.pcFolder.replace('/', '\\')),
-                        enabled = pcReady,
-                    ) { pickPc = true }
+                    Text(
+                        ps.phoneFolder.removePrefix(storageRoot).trim('/').ifEmpty { "Phone" } + "  →  " +
+                            pcFolderLabel(settings.pc, ps),
+                        style = small, color = dim, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+                    )
 
                     if (on || ps.lastRun > 0 || progress != null) {
                         HorizontalDivider(Modifier.padding(vertical = 12.dp))
@@ -409,27 +397,97 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
                         if (ps.shrinkVideos) ShrinkerPanel(target, active = visible)
                     }
 
-                    HorizontalDivider(Modifier.padding(top = 8.dp))
-                    TextButton(onClick = { more = !more }, contentPadding = PaddingValues(0.dp)) {
-                        Text(if (more) "Less" else "Options")
-                    }
-                    if (more) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Picker("Check for new files", "Every " + fmtInterval(ps.intervalMin), PHOTO_INTERVALS.map { "Every " + fmtInterval(it) }) { i ->
-                                save { it.copy(intervalMin = PHOTO_INTERVALS[i]) }
-                            }
-                            Toggle("Only on Wi-Fi", null, ps.wifiOnly) { v -> save { it.copy(wifiOnly = v) } }
-                            Toggle("Only while charging", null, ps.chargingOnly) { v -> save { it.copy(chargingOnly = v) } }
-                            TextButton(onClick = { confirmForget = true }, contentPadding = PaddingValues(0.dp)) {
-                                Text("Recheck all files")
-                            }
-                        }
-                    }
                 }
             }
             Spacer(Modifier.height(24.dp))
         }
     }
+
+    preview?.let { res ->
+        val items = res.getOrNull()
+        val close = { preview = null; turningOn = false }
+        AlertDialog(
+            onDismissRequest = close,
+            title = { Text(if (turningOn) "Turn on photo backup?" else "Preview") },
+            text = {
+                Column {
+                    if (items == null) Text(friendlyError(res.exceptionOrNull()!!), color = MaterialTheme.colorScheme.error)
+                    else {
+                        Text(
+                            if (items.isEmpty()) "Nothing new: everything in this folder is already on the PC."
+                            else "${items.size} files, ${fmtBytes(items.sumOf { it.size })} will be copied to the PC. Nothing is deleted.",
+                        )
+                        if (turningOn) Text(
+                            "Then automatically every ${fmtInterval(ps.intervalMin)}" + (if (ps.wifiOnly) ", on Wi-Fi." else ".") +
+                                " Folders and timing are in Settings.",
+                            style = small, color = dim,
+                        )
+                        val renamed = items.count { it.renamed }
+                        if (renamed > 0) Text(
+                            "$renamed have the same name as a different PC file and will be saved as \"name (2)\".",
+                            style = small, color = MaterialTheme.colorScheme.error,
+                        )
+                        if (items.isNotEmpty()) {
+                            Spacer(Modifier.height(8.dp))
+                            LazyColumn(Modifier.height(360.dp)) {
+                                items(items.take(300), key = { it.rel }) { PreviewRow(ps.phoneFolder, it) }
+                                if (items.size > 300) item { Text("…and ${items.size - 300} more", style = small, color = dim) }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (turningOn && items != null) TextButton(onClick = {
+                    save { it.copy(auto = true, configured = true) }
+                    tellPc()
+                    Scheduler.syncNow(ctx, PHOTOS_ID)
+                    close()
+                }) { Text("Turn on") }
+                else TextButton(onClick = close) { Text("Close") }
+            },
+            dismissButton = { if (turningOn) TextButton(onClick = close) { Text("Cancel") } },
+        )
+    }
+}
+
+/** The PC folder as a Windows path, for the photo backup's PC side. */
+private fun pcFolderLabel(pc: SavedPc, ps: PhotoSettings) =
+    "\\\\" + pc.host + "\\" + cleanShare(pc.share) + (if (ps.pcFolder.isBlank()) "" else "\\" + ps.pcFolder.replace('/', '\\'))
+
+/** Photo backup settings, on the Settings tab: folders, schedule, conditions and the periodic recheck. */
+@Composable
+private fun PhotoBackupSettings() {
+    val ctx = LocalContext.current
+    val settings by SettingsStore.settings.collectAsState()
+    val ps = settings.photos
+    val pcReady = settings.pc.isSet && cleanShare(settings.pc.share).isNotEmpty()
+    val storageRoot = remember { Environment.getExternalStorageDirectory().absolutePath }
+    var pickPhone by remember { mutableStateOf(false) }
+    var pickPc by remember { mutableStateOf(false) }
+    var confirmRecheck by remember { mutableStateOf(false) }
+    fun save(f: (PhotoSettings) -> PhotoSettings) {
+        SettingsStore.update { it.copy(photos = f(it.photos)) }
+        Scheduler.applyPhotos(ctx, SettingsStore.settings.value.photos)
+    }
+    fun changeFolders(phone: String? = null, pcFolder: String? = null) {
+        // The "already backed up" memory belongs to one pair of folders.
+        PairStore.resetState(PHOTOS_ID)
+        save { it.copy(phoneFolder = phone ?: it.phoneFolder, pcFolder = pcFolder ?: it.pcFolder) }
+    }
+
+    Section("Photo backup")
+    FolderLine("Phone folder", ps.phoneFolder.removePrefix(storageRoot).trim('/').ifEmpty { "whole phone" }) { pickPhone = true }
+    FolderLine("PC folder", pcFolderLabel(settings.pc, ps), enabled = pcReady) { pickPc = true }
+    Picker("Check for new files", "Every " + fmtInterval(ps.intervalMin), PHOTO_INTERVALS.map { "Every " + fmtInterval(it) }) { i ->
+        save { it.copy(intervalMin = PHOTO_INTERVALS[i]) }
+    }
+    Toggle("Only on Wi-Fi", null, ps.wifiOnly) { v -> save { it.copy(wifiOnly = v) } }
+    Toggle("Only while charging", null, ps.chargingOnly) { v -> save { it.copy(chargingOnly = v) } }
+    Picker("Recheck all files with the PC", recheckLabel(ps.recheckDays), RECHECK_DAYS.map(::recheckLabel)) { i ->
+        save { it.copy(recheckDays = RECHECK_DAYS[i]) }
+    }
+    OutlinedButton(onClick = { confirmRecheck = true }, modifier = Modifier.fillMaxWidth()) { Text("Recheck now") }
 
     if (pickPhone) FolderPicker(
         "Back up from this phone folder",
@@ -467,61 +525,23 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
             }
         },
     )
-    preview?.let { res ->
-        val items = res.getOrNull()
-        val close = { preview = null; turningOn = false }
-        AlertDialog(
-            onDismissRequest = close,
-            title = { Text(if (turningOn) "Turn on photo backup?" else "Preview") },
-            text = {
-                Column {
-                    if (items == null) Text(friendlyError(res.exceptionOrNull()!!), color = MaterialTheme.colorScheme.error)
-                    else {
-                        Text(
-                            if (items.isEmpty()) "Nothing new: everything in this folder is already on the PC."
-                            else "${items.size} files, ${fmtBytes(items.sumOf { it.size })} will be copied to the PC. Nothing is deleted.",
-                        )
-                        if (turningOn) Text(
-                            "Then automatically every ${fmtInterval(ps.intervalMin)}" + (if (ps.wifiOnly) ", on Wi-Fi." else "."),
-                            style = small, color = dim,
-                        )
-                        val renamed = items.count { it.renamed }
-                        if (renamed > 0) Text(
-                            "$renamed have the same name as a different PC file and will be saved as \"name (2)\".",
-                            style = small, color = MaterialTheme.colorScheme.error,
-                        )
-                        if (items.isNotEmpty()) {
-                            Spacer(Modifier.height(8.dp))
-                            LazyColumn(Modifier.height(360.dp)) {
-                                items(items.take(300), key = { it.rel }) { PreviewRow(ps.phoneFolder, it) }
-                                if (items.size > 300) item { Text("…and ${items.size - 300} more", style = small, color = dim) }
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                if (turningOn && items != null) TextButton(onClick = {
-                    save { it.copy(auto = true, configured = true) }
-                    tellPc()
-                    Scheduler.syncNow(ctx, PHOTOS_ID)
-                    close()
-                }) { Text("Turn on") }
-                else TextButton(onClick = close) { Text("Close") }
-            },
-            dismissButton = { if (turningOn) TextButton(onClick = close) { Text("Cancel") } },
-        )
-    }
-    if (confirmForget) AlertDialog(
-        onDismissRequest = { confirmForget = false },
-        title = { Text("Recheck all files?") },
-        text = { Text("The next backup compares every file with the PC again. Nothing is deleted.") },
-        confirmButton = { TextButton(onClick = { PairStore.resetState(PHOTOS_ID); confirmForget = false }) { Text("Check again") } },
-        dismissButton = { TextButton(onClick = { confirmForget = false }) { Text("Cancel") } },
+    if (confirmRecheck) AlertDialog(
+        onDismissRequest = { confirmRecheck = false },
+        title = { Text("Recheck all files now?") },
+        text = { Text("Compares every file with the PC and copies anything missing there. Nothing is deleted.") },
+        confirmButton = {
+            TextButton(onClick = {
+                PairStore.resetState(PHOTOS_ID)
+                save { it.copy(lastRecheck = System.currentTimeMillis()) }
+                if (ps.configured) Scheduler.syncNow(ctx, PHOTOS_ID)
+                confirmRecheck = false
+            }) { Text("Recheck") }
+        },
+        dismissButton = { TextButton(onClick = { confirmRecheck = false }) { Text("Cancel") } },
     )
 }
 
-/** "From this phone   DCIM   Change" */
+/** "Phone folder   DCIM   Change" */
 @Composable
 private fun FolderLine(label: String, value: String, enabled: Boolean = true, onChange: () -> Unit) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -592,6 +612,8 @@ private fun SettingsScreen(onAllLogs: () -> Unit) {
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+
+            PhotoBackupSettings()
 
             Section("Speed limit")
             Picker("Upload (to PC)", speedLimitLabel(settings.uploadLimitKb), SPEED_LIMITS_KB.map(::speedLimitLabel)) { i ->

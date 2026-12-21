@@ -239,6 +239,13 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
         try {
             if (!settings.pc.isSet || cleanShare(settings.pc.share).isEmpty()) throw SyncAbort("No PC saved – set it up in Settings")
             if (!ps.configured) throw SyncAbort("Photo backup is not set up yet")
+            // Now and then compare every file with the PC again, so files removed there are copied back.
+            val now = System.currentTimeMillis()
+            if (ps.recheckDays > 0 && now - ps.lastRecheck >= ps.recheckDays * 86_400_000L) {
+                if (ps.lastRecheck > 0) logger.add(LogType.INFO, "Rechecking every file with the PC (every ${ps.recheckDays} days)")
+                PairStore.resetState(PHOTOS_ID)
+                SettingsStore.update { it.copy(photos = it.photos.copy(lastRecheck = now)) }
+            }
             if (!android.os.Environment.isExternalStorageManager())
                 throw SyncAbort("\"All files access\" permission is not granted")
             val r = Smb(ps.target(settings.pc), { SettingsStore.settings.value.uploadLimitBytes }).use { smb ->

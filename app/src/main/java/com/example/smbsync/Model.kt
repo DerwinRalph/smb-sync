@@ -255,12 +255,17 @@ data class PhotoSettings(
     val configured: Boolean = false,
     /** Second switch: ask the PC video shrinker to make 1080p copies of the backed-up videos. */
     val shrinkVideos: Boolean = true,
+    /** Every this many days the next backup compares every file with the PC again (0 = never). */
+    val recheckDays: Int = 10,
+    val lastRecheck: Long = 0,
 ) {
     /** The PC side of a photo backup, shaped like a folder pair so [Smb] can use it. */
     fun target(pc: SavedPc) = pc.asPair().copy(remotePath = pcFolder)
 }
 
 val PHOTO_INTERVALS = listOf(15L, 30L, 60L, 360L, 1440L)
+val RECHECK_DAYS = listOf(0, 1, 3, 7, 10, 30)
+fun recheckLabel(days: Int) = when (days) { 0 -> "Never"; 1 -> "Every day"; else -> "Every $days days" }
 
 data class AppSettings(
     val pc: SavedPc = SavedPc(),
@@ -303,6 +308,7 @@ object SettingsStore {
                             lastRun = j.optLong("lastRun"), lastResult = j.optString("lastResult"), lastOk = j.optBoolean("lastOk", true),
                             configured = j.optBoolean("configured", false),
                             shrinkVideos = j.optBoolean("shrinkVideos", true),
+                            recheckDays = j.optInt("recheckDays", 10), lastRecheck = j.optLong("lastRecheck"),
                         )
                     } ?: PhotoSettings(),
                 )
@@ -327,6 +333,7 @@ object SettingsStore {
                 put("phoneFolder", p.phoneFolder); put("pcFolder", p.pcFolder); put("auto", p.auto)
                 put("intervalMin", p.intervalMin); put("wifiOnly", p.wifiOnly); put("chargingOnly", p.chargingOnly)
                 put("lastRun", p.lastRun); put("lastResult", p.lastResult); put("lastOk", p.lastOk); put("configured", p.configured); put("shrinkVideos", p.shrinkVideos)
+                put("recheckDays", p.recheckDays); put("lastRecheck", p.lastRecheck)
             })
         }
         val target = file ?: return
