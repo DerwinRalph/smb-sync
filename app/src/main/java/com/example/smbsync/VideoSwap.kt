@@ -111,6 +111,28 @@ class SwapTrash(private val dir: File) {
         if (!trashed.renameTo(original)) throw IllegalStateException("couldn't put ${original.name} back from the trash")
     }
 
+    /** Copies [original] into the trash (it stays where it is) and checks the copy against [sha]. */
+    fun keepCopy(original: File, sha: String, now: Long): File {
+        dir.mkdirs()
+        File(dir, ".nomedia").let { if (!it.exists()) it.createNewFile() }
+        val dest = File(dir, "${now}_${original.name}")
+        try {
+            overwrite(original, dest)
+            if (dest.length() != original.length() || sha256(dest) != sha) throw IllegalStateException("the trash copy of ${original.name} didn't match")
+        } catch (e: Exception) {
+            dest.delete()
+            throw e
+        }
+        index.appendText("${dest.name}\t${original.path}\t$now\n")
+        return dest
+    }
+
+    /** Deletes a trash file and its index line (the original was put back). */
+    fun forget(trashed: File) {
+        trashed.delete()
+        if (index.exists()) index.writeText(index.readLines().filter { it.isNotBlank() && it.substringBefore('\t') != trashed.name }.joinToString("") { "$it\n" })
+    }
+
     /** Files in the trash: name in the trash, where it came from, when it was put there. */
     fun items(): List<Triple<File, String, Long>> {
         if (!index.exists()) return emptyList()
@@ -234,22 +256,30 @@ class VideoSwap(
                 tmp.delete()
                 return@forEachIndexed skip(it.rel, "the copy didn't arrive intact")
             }
-            tmp.setLastModified(mtime)
-            // 4. Original to the trash, copy in its place; undo if the second step fails.
+            // 4. A checked copy of the original into the trash, then the small copy written over the original in
+            //    place. (Renaming files away and back makes Gallery lose the video.) Undone if anything fails.
             val trashed = try {
-                trash.put(original, now())
+                trash.keepCopy(original, it.srcSha, now())
             } catch (e: Exception) {
                 tmp.delete()
-                return@forEachIndexed skip(it.rel, e.message ?: "couldn't move it to the trash")
+                return@forEachIndexed skip(it.rel, e.message ?: "couldn't copy it to the trash")
             }
-            if (!tmp.renameTo(original)) {
-                try {
-                    trash.restore(trashed, original)
+            try {
+                overwrite(tmp, original)
+                if (original.length() != it.copySize || sha256(original) != it.copySha) throw IllegalStateException("copy didn't land intact")
+            } catch (e: Exception) {
+                val back = try {
+                    overwrite(trashed, original)
+                    original.length() == it.size && sha256(original) == it.srcSha
                 } catch (_: Exception) {
+                    false
                 }
+                if (back) trash.forget(trashed)
+                original.setLastModified(mtime)
                 tmp.delete()
-                return@forEachIndexed skip(it.rel, "couldn't put the copy in place; original restored")
+                return@forEachIndexed skip(it.rel, if (back) "couldn't put the copy in place; original kept" else "couldn't put the copy in place; original is in the app's trash")
             }
+            tmp.delete()
             original.setLastModified(mtime)
             ledger.add(SwapLedger.Swap(it.rel, original.length(), original.lastModified(), it.size, now()))
             scanned(original)
@@ -258,5 +288,15 @@ class VideoSwap(
             log(LogType.INFO, "Made smaller: ${it.rel} (saves ${fmtBytes(it.saves)})", 0)
         }
         return SwapResult(swapped, freed, skipped)
+    }
+}
+
+/** Writes [from]'s bytes over [to] in place (same file, so the media index keeps its entry), synced to disk. */
+fun overwrite(from: File, to: File) {
+    java.io.FileInputStream(from).use { input ->
+        FileOutputStream(to).use { out ->
+            input.copyTo(out, 1 shl 20)
+            out.fd.sync()
+        }
     }
 }
