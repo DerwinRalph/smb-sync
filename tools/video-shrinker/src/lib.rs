@@ -786,6 +786,8 @@ mod tests {
         assert!(!marker_enabled(&t));
         fs::write(&m, r#"{"app":"SMB Sync"}"#).unwrap(); // older marker without the switch
         assert!(marker_enabled(&t));
+        fs::write(&m, r#"{"enabled":true,"shrinkVideos":false}"#).unwrap(); // backup on, shrinking off
+        assert!(!marker_enabled(&t));
         fs::remove_dir_all(&t).unwrap();
     }
 
@@ -973,12 +975,13 @@ fn backup_folders(cfg: &Config) -> Result<Vec<Layout>, String> {
     Ok(v)
 }
 
-/// The phone sets `"enabled": false` in its marker when photo backup is switched off.
+/// The phone's two switches, mirrored in its marker: `"enabled"` (photo backup) and `"shrinkVideos"`.
+/// Copies are made only while both are on; a missing value counts as on.
 pub fn marker_enabled(src: &Path) -> bool {
     fs::read_to_string(src.join(APP_DIR).join(MARKER))
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .map(|v| v["enabled"].as_bool().unwrap_or(true))
+        .map(|v| v["enabled"].as_bool().unwrap_or(true) && v["shrinkVideos"].as_bool().unwrap_or(true))
         .unwrap_or(true)
 }
 

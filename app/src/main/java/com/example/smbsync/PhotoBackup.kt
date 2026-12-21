@@ -12,17 +12,19 @@ const val APP_DIR = ".smbsync"
 const val MARKER = "$APP_DIR/backup.json"
 const val SHRINKER_STATUS = "$APP_DIR/status.json"
 
-private val ENABLED = Regex(""""enabled"\s*:\s*(true|false)""")
+private fun flag(text: String, key: String) =
+    Regex(""""$key"\s*:\s*(true|false)""").find(text)?.groupValues?.get(1) != "false"
 
-/** The On/Off value in a marker's text (no JSON library, so it also runs in plain unit tests). */
-fun markerEnabled(text: String): Boolean = ENABLED.find(text)?.groupValues?.get(1) != "false"
+/** Whether the PC should make video copies for this backup, from a marker's text (missing = yes). */
+fun markerEnabled(text: String): Boolean = flag(text, "enabled") && flag(text, "shrinkVideos")
 
-/** Marker contents for this phone; `enabled` mirrors the Photo backup switch. */
+/** Marker contents for this phone; `enabled` and `shrinkVideos` mirror the two switches. */
 fun markerJson(ps: PhotoSettings): String = """{
   "app": "SMB Sync",
   "kind": "photo backup",
   "version": 1,
   "enabled": ${ps.auto},
+  "shrinkVideos": ${ps.shrinkVideos},
   "phone": "${(android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL).replace("\"", "")}",
   "phoneFolder": "${ps.phoneFolder.replace("\\", "/").replace("\"", "")}",
   "updated": ${System.currentTimeMillis()}

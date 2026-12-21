@@ -359,8 +359,7 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
                     }
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "Copies new photos and videos to your PC at full quality, and the PC makes small 1080p copies " +
-                            "of the videos. Nothing is ever deleted or replaced.",
+                        "Copies new photos and videos to your PC at full quality. Nothing on the phone is changed.",
                         style = small, color = dim,
                     )
                     Spacer(Modifier.height(12.dp))
@@ -392,8 +391,25 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
 
                     if (on && pcReady) {
                         HorizontalDivider(Modifier.padding(vertical = 12.dp))
-                        // Found automatically: the PC video shrinker writes its status into this backup's .smbsync folder.
-                        ShrinkerPanel(target)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Shrink videos", style = MaterialTheme.typography.titleMedium)
+                                Text(if (ps.shrinkVideos) "On" else "Off", style = MaterialTheme.typography.labelLarge,
+                                    color = if (ps.shrinkVideos) MaterialTheme.colorScheme.primary else dim)
+                            }
+                            Switch(ps.shrinkVideos, { v -> save { it.copy(shrinkVideos = v) }; tellPc() })
+                        }
+                        Text(
+                            "Your PC makes small 1080p copies of the backed-up videos (HDR stays HDR). The originals stay on " +
+                                "the PC, untouched. Coming next: the phone swaps its big videos for these copies to free up space, " +
+                                "always asking first.",
+                            style = small, color = dim,
+                        )
+                        if (ps.shrinkVideos) {
+                            Spacer(Modifier.height(8.dp))
+                            // Found automatically: the PC video shrinker writes its status into this backup's .smbsync folder.
+                            ShrinkerPanel(target)
+                        }
                     }
 
                     HorizontalDivider(Modifier.padding(top = 8.dp))
