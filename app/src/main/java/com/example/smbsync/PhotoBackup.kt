@@ -11,6 +11,8 @@ const val APP_DIR = ".smbsync"
 /** Tells the PC video shrinker "this folder is a photo backup"; it only works on folders that have it. */
 const val MARKER = "$APP_DIR/backup.json"
 const val SHRINKER_STATUS = "$APP_DIR/status.json"
+/** The PC video shrinker's record of every video it has handled (JSON lines). */
+const val SHRINKER_MANIFEST = "$APP_DIR/shrinker/manifest.jsonl"
 
 private fun flag(text: String, key: String) =
     Regex(""""$key"\s*:\s*(true|false)""").find(text)?.groupValues?.get(1) != "false"
