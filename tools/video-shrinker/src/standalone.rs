@@ -96,6 +96,10 @@ fn main() {
         }
         return;
     }
+    if !install_steps_ffmpeg() {
+        return;
+    }
+    let cfg = default_config(); // picks up a freshly installed ffmpeg
     let text = "Install the SMB Sync video shrinker?\n\n\
         It runs quietly in the background, starts with Windows, and makes small 1080p copies of the videos \
         your phone backs up with SMB Sync. Your original videos are never changed.\n\n\
@@ -104,6 +108,31 @@ fn main() {
         match install(&cfg) {
             Ok(m) => ui::info(&m),
             Err(e) => ui::error(&e),
+        }
+    }
+}
+
+/// Makes sure ffmpeg is there before installing: if it's missing, offers to install it with winget.
+/// Returns false if the user said no or it couldn't be installed.
+fn install_steps_ffmpeg() -> bool {
+    if find_ffmpeg().is_some() {
+        return true;
+    }
+    let text = "The video shrinker needs ffmpeg (free video tool, about 100 MB), and it isn't installed.\n\n\
+        Install it now? This runs \"winget install Gyan.FFmpeg\" in a window and accepts winget's source and \
+        package terms. It takes a minute or two.";
+    if !ui::ask(text) {
+        ui::info(&format!("The shrinker wasn't installed.\n\n{FFMPEG_MANUAL}"));
+        return false;
+    }
+    match install_ffmpeg() {
+        Ok((f, _)) => {
+            ui::info(&format!("ffmpeg is installed:\n{}", f.display()));
+            true
+        }
+        Err(e) => {
+            ui::error(&e);
+            false
         }
     }
 }

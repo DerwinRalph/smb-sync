@@ -36,7 +36,9 @@ app shows that progress on the Photos tab. Nothing is written while idle.
 
 ## For users: one file
 
-`SMBSyncShrinker.exe` is all a user needs (plus ffmpeg with an NVIDIA GPU):
+`SMBSyncShrinker.exe` is all a user needs (plus an NVIDIA GPU). ffmpeg is found wherever it usually lives
+(next to the program, PATH, winget, Chocolatey, Scoop, `C:\ffmpeg\bin`), preferring a build with `hevc_nvenc`;
+if there is none, the installer offers to run `winget install Gyan.FFmpeg` for you:
 
 1. In the SMB Sync app, turn on **Photo backup**. Its first backup leaves `.smbsync\backup.json` in the PC folder.
 2. On the PC, double-click `SMBSyncShrinker.exe` → **Yes**. It copies itself to

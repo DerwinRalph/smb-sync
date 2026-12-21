@@ -783,6 +783,30 @@ mod tests {
     }
 
     #[test]
+    fn ffmpeg_found_in_the_usual_places() {
+        let t = std::env::temp_dir().join(format!("shrinktest-ff-{}", std::process::id()));
+        let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+        let local = t.join("Local");
+        let gyan = local.join("Microsoft/WinGet/Packages/Gyan.FFmpeg_x/ffmpeg-9.0-full_build/bin");
+        let other = local.join("Microsoft/WinGet/Packages/yt-dlp.FFmpeg_x/ffmpeg-n7-win64/bin");
+        let on_path = t.join("tools");
+        for d in [&gyan, &other, &on_path, &t.join("app")] {
+            fs::create_dir_all(d).unwrap();
+        }
+        for d in [&gyan, &other, &on_path] {
+            fs::write(d.join(exe), b"x").unwrap();
+        }
+        let path_env = std::env::join_paths([on_path.clone(), t.join("missing")]).unwrap().to_string_lossy().to_string();
+        let found = ffmpeg_candidates(&t.join("app"), &path_env, Some(&local), None);
+        // PATH first, then winget with Gyan's build before others; missing folders ignored.
+        assert_eq!(found, vec![on_path.join(exe), gyan.join(exe), other.join(exe)]);
+        fs::write(t.join("app").join(exe), b"x").unwrap(); // a copy next to the program wins
+        assert_eq!(ffmpeg_candidates(&t.join("app"), &path_env, Some(&local), None)[0], t.join("app").join(exe));
+        assert!(ffmpeg_candidates(&t.join("app"), "", None, None).len() >= 1);
+        fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
     fn phone_switch_in_marker() {
         let t = std::env::temp_dir().join(format!("shrinktest-marker-{}", std::process::id()));
         fs::create_dir_all(t.join(APP_DIR)).unwrap();
@@ -992,19 +1016,98 @@ pub fn marker_enabled(src: &Path) -> bool {
         .unwrap_or(true)
 }
 
-/// ffmpeg next to the program wins over the one on PATH.
+/// Places ffmpeg is usually installed on Windows, best first: next to this program, on PATH, winget
+/// (its shortcut folder and its package folders, Gyan's build first), Chocolatey, Scoop, C:\ffmpeg.
+pub fn ffmpeg_candidates(exe_dir: &Path, path_env: &str, local_app_data: Option<&Path>, user_profile: Option<&Path>) -> Vec<PathBuf> {
+    let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let mut v = vec![exe_dir.join(name)];
+    v.extend(std::env::split_paths(path_env).map(|d| d.join(name)));
+    if let Some(l) = local_app_data {
+        let winget = l.join("Microsoft").join("WinGet");
+        v.push(winget.join("Links").join(name));
+        // Packages\<id>\<ffmpeg-x.y-full_build>\bin\ffmpeg.exe; the version folder changes on upgrade.
+        if let Ok(rd) = fs::read_dir(winget.join("Packages")) {
+            let mut pkgs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().to_lowercase().contains("ffmpeg")).collect();
+            pkgs.sort_by_key(|p| !p.to_string_lossy().contains("Gyan"));
+            for pkg in pkgs {
+                if let Ok(rd) = fs::read_dir(&pkg) {
+                    for e in rd.flatten() {
+                        v.push(e.path().join("bin").join(name));
+                        v.push(e.path().join(name));
+                    }
+                }
+            }
+        }
+    }
+    v.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin").join(name));
+    if let Some(u) = user_profile {
+        v.push(u.join("scoop").join("shims").join(name));
+    }
+    v.push(PathBuf::from(r"C:\ffmpeg\bin").join(name));
+    let mut seen = std::collections::HashSet::new();
+    v.into_iter().filter(|p| p.is_file() && seen.insert(p.clone())).collect()
+}
+
+fn encoders_ok(ffmpeg: &Path) -> bool {
+    hidden(Command::new(ffmpeg))
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("hevc_nvenc"))
+        .unwrap_or(false)
+}
+
+/// The ffmpeg to use: the first one found that has the NVIDIA HEVC encoder, else the first one found.
+/// Returns (ffmpeg, ffprobe) with ffprobe from the same folder when it is there.
+pub fn find_ffmpeg() -> Option<(PathBuf, PathBuf)> {
+    let found = ffmpeg_candidates(
+        &exe_dir(),
+        &std::env::var("PATH").unwrap_or_default(),
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).as_deref(),
+        std::env::var_os("USERPROFILE").map(PathBuf::from).as_deref(),
+    );
+    let best = found.iter().find(|p| encoders_ok(p)).or(found.first())?.clone();
+    let probe = best.with_file_name(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" });
+    Some((best.clone(), if probe.is_file() { probe } else { PathBuf::from("ffprobe") }))
+}
+
+/// Unless the config names them, use the ffmpeg found by [`find_ffmpeg`] (looked up at every start, so a
+/// winget upgrade that moves it doesn't break anything).
 fn tools(cfg: &mut Config) {
-    for (field, name) in [(&mut cfg.ffmpeg, "ffmpeg.exe"), (&mut cfg.ffprobe, "ffprobe.exe")] {
-        let local = exe_dir().join(name);
-        if (field == "ffmpeg" || field == "ffprobe") && local.is_file() {
-            *field = local.display().to_string();
+    if cfg.ffmpeg == "ffmpeg" {
+        if let Some((f, p)) = find_ffmpeg() {
+            cfg.ffmpeg = f.display().to_string();
+            if cfg.ffprobe == "ffprobe" {
+                cfg.ffprobe = p.display().to_string();
+            }
         }
     }
 }
 
+/// Installs ffmpeg with winget (in a visible window, so progress shows) and returns it once found.
+pub fn install_ffmpeg() -> Result<(PathBuf, PathBuf), String> {
+    let has_winget = hidden(Command::new("winget")).arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
+    if !has_winget {
+        return Err(FFMPEG_MANUAL.into());
+    }
+    let status = Command::new("winget")
+        .args(["install", "--id", "Gyan.FFmpeg", "-e", "--source", "winget", "--accept-source-agreements", "--accept-package-agreements"])
+        .status()
+        .map_err(|e| format!("couldn't run winget: {e}"))?;
+    find_ffmpeg().ok_or_else(|| {
+        format!(
+            "winget finished (exit code {}) but ffmpeg still wasn't found.\n\n{FFMPEG_MANUAL}",
+            status.code().unwrap_or(-1)
+        )
+    })
+}
+
+pub const FFMPEG_MANUAL: &str = "Install ffmpeg by hand:\n  1. Download \"ffmpeg-release-full.7z\" from https://www.gyan.dev/ffmpeg/builds/\n  \
+    2. Extract it and copy ffmpeg.exe and ffprobe.exe from its bin folder to C:\\ffmpeg\\bin\n  3. Start this again.";
+
 pub fn has_nvenc(cfg: &Config) -> Result<(), String> {
     let o = hidden(Command::new(&cfg.ffmpeg)).args(["-hide_banner", "-encoders"]).output().map_err(|_| {
-        "ffmpeg isn't installed. Open PowerShell and run:\n\n    winget install Gyan.FFmpeg\n\nthen start this again.".to_string()
+        "ffmpeg isn't installed. Open PowerShell and run:\n\n    winget install Gyan.FFmpeg\n\nthen start this again \
+         (or double-click SMBSyncShrinker.exe, which offers to install it).".to_string()
     })?;
     if String::from_utf8_lossy(&o.stdout).contains("hevc_nvenc") {
         Ok(())
@@ -1190,13 +1293,20 @@ pub fn cli(args: &[String], console: bool) -> i32 {
             Err(e) => fail(e),
         };
     }
-    // One shrinker per PC.
-    let _instance = match lock(&std::env::temp_dir().join("smbsync-shrinker")) {
-        Ok(l) => l,
-        Err(e) => return fail(e),
+    // One shrinker per PC (a dry run writes nothing, so it may run next to it).
+    let _instance = if dry {
+        None
+    } else {
+        match lock(&std::env::temp_dir().join("smbsync-shrinker")) {
+            Ok(l) => Some(l),
+            Err(e) => return fail(e),
+        }
     };
     if let Err(e) = has_nvenc(&cfg) {
         return fail(e);
+    }
+    if console && (once || dry) {
+        println!("{} using {}", stamp(), cfg.ffmpeg);
     }
     let _ = fs::remove_file(&err_file);
 
@@ -1238,7 +1348,12 @@ pub fn cli(args: &[String], console: bool) -> i32 {
             println!("{} no photo backup folders found on this PC's shared folders yet", stamp());
         }
         for l in &folders {
-            let Ok(_folder_lock) = lock(&l.state) else { continue };
+            let _folder_lock = if dry {
+                None
+            } else {
+                let Ok(lk) = lock(&l.state) else { continue };
+                Some(lk)
+            };
             let log_path = l.state.join("shrinker.log");
             let mut log = |msg: &str| {
                 live.line(msg);
