@@ -72,9 +72,14 @@ class Throttle(
 
 /**
  * Thin wrapper over smbj for one pair's share + base folder.
- * [speedLimit] gives the global limit in bytes per second (0 = none), read at the start of each file.
+ * [uploadLimit] and [downloadLimit] give the speed limits in bytes per second (0 = none), read at the start
+ * of each file.
  */
-class Smb(private val pair: SyncPair, private val speedLimit: () -> Long = { 0L }) : Remote {
+class Smb(
+    private val pair: SyncPair,
+    private val uploadLimit: () -> Long = { 0L },
+    private val downloadLimit: () -> Long = { 0L },
+) : Remote {
     private val client = SMBClient(
         SmbConfig.builder()
             .withTimeout(30, TimeUnit.SECONDS)
@@ -163,7 +168,7 @@ class Smb(private val pair: SyncPair, private val speedLimit: () -> Long = { 0L 
             full(rel), EnumSet.of(AccessMask.GENERIC_READ), null,
             SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, null
         ).use { f ->
-            f.inputStream.use { copy(it, out, onBytes, stopped) }
+            f.inputStream.use { copy(it, out, onBytes, stopped, downloadLimit()) }
         }
     }
 
@@ -176,7 +181,7 @@ class Smb(private val pair: SyncPair, private val speedLimit: () -> Long = { 0L 
                 tmp, EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.DELETE), null,
                 SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OVERWRITE_IF, null
             ).use { f ->
-                f.outputStream.use { copy(input, it, onBytes, stopped) }
+                f.outputStream.use { copy(input, it, onBytes, stopped, uploadLimit()) }
                 val keep = FileTime(0)
                 f.setFileInformation(FileBasicInformation(keep, keep, FileTime.ofEpochMillis(mtime), keep, 0))
                 f.rename(target, true)
@@ -193,8 +198,8 @@ class Smb(private val pair: SyncPair, private val speedLimit: () -> Long = { 0L 
     override fun deleteFile(rel: String) = share.rm(full(rel))
     override fun deleteEmptyDir(rel: String) = share.rmdir(full(rel), false)
 
-    private fun copy(input: InputStream, out: OutputStream, onBytes: (Long) -> Unit, stopped: () -> Boolean) {
-        val throttle = Throttle(speedLimit())
+    private fun copy(input: InputStream, out: OutputStream, onBytes: (Long) -> Unit, stopped: () -> Boolean, limit: Long) {
+        val throttle = Throttle(limit)
         val buf = ByteArray(throttle.chunk(1 shl 20))
         var total = 0L
         while (true) {

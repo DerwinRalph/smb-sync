@@ -241,7 +241,7 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             if (!ps.configured) throw SyncAbort("Photo backup is not set up yet")
             if (!android.os.Environment.isExternalStorageManager())
                 throw SyncAbort("\"All files access\" permission is not granted")
-            val r = Smb(ps.target(settings.pc)) { SettingsStore.settings.value.speedLimitBytes }.use { smb ->
+            val r = Smb(ps.target(settings.pc), { SettingsStore.settings.value.uploadLimitBytes }).use { smb ->
                 PhotoBackup(java.io.File(ps.phoneFolder), smb, PairStore.stateFile(PHOTOS_ID), logger::add, { p ->
                     SyncStatus.set(PHOTOS_ID, p)
                     val now = System.currentTimeMillis()
@@ -292,7 +292,7 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
         val logger = SyncLog(PairStore.logFile(pair.id))
         logger.add(LogType.START, "${pair.mode.label} · ${if (manual) "manual" else "scheduled"}")
         var lastNotify = 0L
-        val engine = SyncEngine(pair, Smb(pair) { SettingsStore.settings.value.speedLimitBytes }, PairStore.stateFile(pair.id), logger::add, { p ->
+        val engine = SyncEngine(pair, Smb(pair, { SettingsStore.settings.value.uploadLimitBytes }, { SettingsStore.settings.value.downloadLimitBytes }), PairStore.stateFile(pair.id), logger::add, { p ->
             SyncStatus.set(pair.id, p)
             val now = System.currentTimeMillis()
             if (foreground && now - lastNotify > 1000) {

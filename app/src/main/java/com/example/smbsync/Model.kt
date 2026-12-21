@@ -262,8 +262,14 @@ data class PhotoSettings(
 
 val PHOTO_INTERVALS = listOf(15L, 30L, 60L, 360L, 1440L)
 
-data class AppSettings(val pc: SavedPc = SavedPc(), val speedLimitKb: Int = 0, val photos: PhotoSettings = PhotoSettings()) {
-    val speedLimitBytes: Long get() = speedLimitKb.toLong() * 1024
+data class AppSettings(
+    val pc: SavedPc = SavedPc(),
+    val uploadLimitKb: Int = 0,
+    val downloadLimitKb: Int = 0,
+    val photos: PhotoSettings = PhotoSettings(),
+) {
+    val uploadLimitBytes: Long get() = uploadLimitKb.toLong() * 1024
+    val downloadLimitBytes: Long get() = downloadLimitKb.toLong() * 1024
 }
 
 /** App-wide settings, kept in settings.json next to (not inside) pairs.json. */
@@ -285,7 +291,9 @@ object SettingsStore {
                         pc.optString("host"), pc.optString("share"), pc.optString("username"),
                         Crypto.dec(pc.optString("password")),
                     ),
-                    speedLimitKb = o.optInt("speedLimitKb", 0).coerceAtLeast(0),
+                    // Older versions had one limit for both directions.
+                    uploadLimitKb = o.optInt("uploadLimitKb", o.optInt("speedLimitKb", 0)).coerceAtLeast(0),
+                    downloadLimitKb = o.optInt("downloadLimitKb", o.optInt("speedLimitKb", 0)).coerceAtLeast(0),
                     photos = o.optJSONObject("photos")?.let { j ->
                         val d = PhotoSettings()
                         PhotoSettings(
@@ -312,7 +320,8 @@ object SettingsStore {
                 put("host", s.pc.host); put("share", s.pc.share); put("username", s.pc.username)
                 put("password", Crypto.enc(s.pc.password))
             })
-            put("speedLimitKb", s.speedLimitKb)
+            put("uploadLimitKb", s.uploadLimitKb)
+            put("downloadLimitKb", s.downloadLimitKb)
             put("photos", JSONObject().apply {
                 val p = s.photos
                 put("phoneFolder", p.phoneFolder); put("pcFolder", p.pcFolder); put("auto", p.auto)

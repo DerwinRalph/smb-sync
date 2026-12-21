@@ -195,6 +195,9 @@ private fun App(hasStorage: Boolean, grantStorage: () -> Unit, hasLan: Boolean, 
     val pager = androidx.compose.foundation.pager.rememberPagerState(initialPage = page) { Tab.entries.size }
     val scope = rememberCoroutineScope()
     LaunchedEffect(pager.currentPage) { page = pager.currentPage }
+    // Live readings from the PC only while the app is in front.
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    val resumed = lifecycle.currentStateFlow.collectAsState().value.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
     Scaffold(
         bottomBar = {
             NavigationBar {
@@ -214,7 +217,10 @@ private fun App(hasStorage: Boolean, grantStorage: () -> Unit, hasLan: Boolean, 
             pager, Modifier.fillMaxSize().padding(pad).consumeWindowInsets(pad), beyondViewportPageCount = 1,
         ) { i ->
             when (Tab.entries[i]) {
-                Tab.PHOTOS -> PhotosScreen(hasStorage, grantStorage, { scope.launch { pager.animateScrollToPage(Tab.SETTINGS.ordinal) } }, { screen = Screen.Log(PHOTOS_ID) })
+                Tab.PHOTOS -> PhotosScreen(
+                    hasStorage, grantStorage, { scope.launch { pager.animateScrollToPage(Tab.SETTINGS.ordinal) } },
+                    { screen = Screen.Log(PHOTOS_ID) }, visible = resumed && pager.currentPage == Tab.PHOTOS.ordinal,
+                )
                 Tab.FOLDERS -> HomeScreen(hasStorage, grantStorage, hasLan, grantLan, { screen = Screen.Edit(it) }, { screen = Screen.Log(it) })
                 Tab.SETTINGS -> SettingsScreen { screen = Screen.Log(null) }
             }
@@ -236,7 +242,7 @@ private val PhotoIcon = pathIcon(
 // ---------------------------------------------------------------- Photos
 
 @Composable
-private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSettings: () -> Unit, openLog: () -> Unit) {
+private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSettings: () -> Unit, openLog: () -> Unit, visible: Boolean) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val settings by SettingsStore.settings.collectAsState()
@@ -399,11 +405,8 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
                             }
                             Switch(ps.shrinkVideos, { v -> save { it.copy(shrinkVideos = v) }; tellPc() })
                         }
-                        if (ps.shrinkVideos) {
-                            Spacer(Modifier.height(8.dp))
-                            // Found automatically: the PC video shrinker writes its status into this backup's .smbsync folder.
-                            ShrinkerPanel(target)
-                        }
+                        // Shown only while the PC is shrinking; found through this backup's .smbsync folder.
+                        if (ps.shrinkVideos) ShrinkerPanel(target, active = visible)
                     }
 
                     HorizontalDivider(Modifier.padding(top = 8.dp))
@@ -591,8 +594,11 @@ private fun SettingsScreen(onAllLogs: () -> Unit) {
             }
 
             Section("Speed limit")
-            Picker("Upload and download", speedLimitLabel(settings.speedLimitKb), SPEED_LIMITS_KB.map(::speedLimitLabel)) { i ->
-                SettingsStore.update { it.copy(speedLimitKb = SPEED_LIMITS_KB[i]) }
+            Picker("Upload (to PC)", speedLimitLabel(settings.uploadLimitKb), SPEED_LIMITS_KB.map(::speedLimitLabel)) { i ->
+                SettingsStore.update { it.copy(uploadLimitKb = SPEED_LIMITS_KB[i]) }
+            }
+            Picker("Download (from PC)", speedLimitLabel(settings.downloadLimitKb), SPEED_LIMITS_KB.map(::speedLimitLabel)) { i ->
+                SettingsStore.update { it.copy(downloadLimitKb = SPEED_LIMITS_KB[i]) }
             }
 
             Section("Logs")

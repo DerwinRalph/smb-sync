@@ -1229,8 +1229,8 @@ pub fn cli(args: &[String], console: bool) -> i32 {
                 .collect(),
         );
         if !dry && !writer_started {
-            if let Some(first) = folders.first() {
-                live::start_writer(live.clone(), first.src.clone());
+            if !folders.is_empty() {
+                live::start_writer(live.clone());
                 writer_started = true;
             }
         }

@@ -1,33 +1,13 @@
-//! Live status for the phone: `output/.shrinker/status.json`, rewritten every couple of seconds with what
-//! the shrinker is doing and how busy the PC is. The SMB Sync app reads it over the network.
+//! Live status for the phone: `.smbsync/status.json`, rewritten every 2 s while a video is being shrunk
+//! (and once when that stops). The SMB Sync app reads it over the network to show the progress.
 
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const STATUS_FILE: &str = "status.json";
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct PcStats {
-    /// Whole-PC CPU use, 0–100.
-    pub cpu: f32,
-    pub ram_used: u64,
-    pub ram_total: u64,
-    /// GPU load and its video-encoder load, 0–100 (None if nvidia-smi is not available).
-    pub gpu: Option<f32>,
-    pub gpu_encoder: Option<f32>,
-    pub gpu_mem_used: Option<u64>,
-    pub gpu_mem_total: Option<u64>,
-    /// Read and write speed of the drive holding the output folder, bytes per second.
-    pub disk_read_bps: u64,
-    pub disk_write_bps: u64,
-    /// Free space on that drive.
-    pub disk_free: u64,
-    pub disk_total: u64,
-}
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Totals {
@@ -79,7 +59,6 @@ pub struct Status {
     pub recent: Vec<String>,
     /// The last few finished videos in this folder, newest first.
     pub done: Vec<Done>,
-    pub pc: PcStats,
 }
 
 /// One status file to keep up to date, with the totals of its own backup folder.
@@ -163,108 +142,25 @@ impl Live {
     }
 }
 
-/// Reads PC load. Kept between calls because CPU and disk speeds are measured as a difference.
-pub struct Sampler {
-    sys: Option<sysinfo::System>,
-    disks: Option<sysinfo::Disks>,
-    out: PathBuf,
-    last: Instant,
-    gpu_at: Option<Instant>,
-    gpu: (Option<f32>, Option<f32>, Option<u64>, Option<u64>),
-}
-
-impl Sampler {
-    pub fn new(out: &Path) -> Self {
-        let mut sys = sysinfo::System::new().ok();
-        if let Some(s) = sys.as_mut() {
-            s.refresh_cpu_usage();
-            s.refresh_memory();
-        }
-        Sampler {
-            sys,
-            disks: sysinfo::Disks::new_with_refreshed_list().ok(),
-            out: out.to_path_buf(),
-            last: Instant::now(),
-            gpu_at: None,
-            gpu: (None, None, None, None),
-        }
-    }
-
-    /// `busy` asks for GPU figures every time; when idle they are refreshed at most once a minute.
-    pub fn sample(&mut self, busy: bool) -> PcStats {
-        let mut p = PcStats::default();
-        let secs = self.last.elapsed().as_secs_f64().max(0.001);
-        self.last = Instant::now();
-        if let Some(s) = self.sys.as_mut() {
-            s.refresh_cpu_usage();
-            s.refresh_memory();
-            p.cpu = s.global_cpu_usage();
-            p.ram_used = s.used_memory();
-            p.ram_total = s.total_memory();
-        }
-        if let Some(d) = self.disks.as_mut() {
-            d.refresh(false);
-            // The disk whose mount point is the longest prefix of the output folder.
-            let out = self.out.display().to_string().trim_start_matches(r"\\?\").to_lowercase();
-            if let Some(disk) = d
-                .iter()
-                .filter(|k| out.starts_with(&k.mount_point().display().to_string().to_lowercase()))
-                .max_by_key(|k| k.mount_point().as_os_str().len())
-            {
-                let u = disk.usage();
-                p.disk_read_bps = (u.read_bytes as f64 / secs) as u64;
-                p.disk_write_bps = (u.written_bytes as f64 / secs) as u64;
-                p.disk_free = disk.available_space();
-                p.disk_total = disk.total_space();
-            }
-        }
-        let due = match self.gpu_at {
-            None => true,
-            Some(t) => busy || t.elapsed() > Duration::from_secs(60),
-        };
-        if due {
-            self.gpu = nvidia_smi();
-            self.gpu_at = Some(Instant::now());
-        }
-        (p.gpu, p.gpu_encoder, p.gpu_mem_used, p.gpu_mem_total) = self.gpu;
-        p
-    }
-}
-
-/// GPU load, encoder load and memory (bytes) from nvidia-smi, which comes with the NVIDIA driver.
-fn nvidia_smi() -> (Option<f32>, Option<f32>, Option<u64>, Option<u64>) {
-    let out = crate::hidden(Command::new("nvidia-smi"))
-        .args(["--query-gpu=utilization.gpu,utilization.encoder,memory.used,memory.total", "--format=csv,noheader,nounits"])
-        .output();
-    let Ok(o) = out else { return (None, None, None, None) };
-    parse_nvidia_smi(&String::from_utf8_lossy(&o.stdout))
-}
-
-pub fn parse_nvidia_smi(text: &str) -> (Option<f32>, Option<f32>, Option<u64>, Option<u64>) {
-    let line = text.lines().next().unwrap_or("");
-    let v: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-    let f = |i: usize| v.get(i).and_then(|s| s.parse::<f32>().ok());
-    let mib = |i: usize| f(i).map(|m| (m as u64) * 1024 * 1024);
-    (f(0), f(1), mib(2), mib(3))
-}
-
-/// Writes the status files every 2 s while working and every 10 s while idle, until the program exits.
-/// `disk_of` picks which drive's free space and activity to report.
-pub fn start_writer(live: Live, disk_of: PathBuf) {
+/// Writes the status files every 2 s while a video is being worked on, and once when that stops, so the
+/// phone can hide its progress. Nothing is written while the shrinker is idle.
+pub fn start_writer(live: Live) {
     std::thread::spawn(move || {
-        let mut sampler = Sampler::new(&disk_of);
+        let mut last_state = String::new();
         loop {
-            let busy = live.snapshot().state != "idle";
-            let pc = sampler.sample(busy);
-            live.update(|s| {
-                s.pc = pc;
-                s.updated = crate::now_ms();
-                s.version = 1;
-            });
-            for (path, status) in live.files() {
-                write_status(&path, &status);
+            let state = live.snapshot().state;
+            let busy = state != "idle" && state != "starting";
+            if busy || state != last_state {
+                live.update(|s| {
+                    s.updated = crate::now_ms();
+                    s.version = 1;
+                });
+                for (path, status) in live.files() {
+                    write_status(&path, &status);
+                }
+                last_state = state;
             }
-            std::thread::sleep(Duration::from_secs(if busy { 2 } else { 10 }));
+            std::thread::sleep(Duration::from_secs(2));
         }
     });
 }
@@ -296,16 +192,6 @@ pub fn parse_progress_line(line: &str, out_secs: &mut f64, speed: &mut f64) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn nvidia_smi_output() {
-        let (g, e, used, total) = parse_nvidia_smi("64, 38, 1234, 6144\n");
-        assert_eq!((g, e), (Some(64.0), Some(38.0)));
-        assert_eq!(used, Some(1234 * 1024 * 1024));
-        assert_eq!(total, Some(6144 * 1024 * 1024));
-        assert_eq!(parse_nvidia_smi(""), (None, None, None, None));
-        assert_eq!(parse_nvidia_smi("[N/A], [N/A], 10, 20").0, None);
-    }
 
     #[test]
     fn ffmpeg_progress_lines() {
