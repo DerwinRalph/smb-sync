@@ -222,6 +222,70 @@ object PairStore {
     }
 }
 
+/** The PC saved once in Settings and offered as the default for new folder pairs. */
+data class SavedPc(val host: String = "", val share: String = "", val username: String = "", val password: String = "") {
+    val isSet: Boolean get() = host.isNotBlank()
+    /** A pair-shaped view of these details so the existing [Smb] code can use them. */
+    fun asPair() = SyncPair(host = host, share = share, username = username, password = password)
+}
+
+/** Choices for the global speed limit, in KB/s; 0 = no limit. */
+val SPEED_LIMITS_KB = listOf(0, 512, 1024, 2048, 5120, 10240, 25600, 51200)
+
+fun speedLimitLabel(kb: Int): String = when {
+    kb <= 0 -> "No limit"
+    kb < 1024 -> "$kb KB/s"
+    else -> "${kb / 1024} MB/s"
+}
+
+data class AppSettings(val pc: SavedPc = SavedPc(), val speedLimitKb: Int = 0) {
+    val speedLimitBytes: Long get() = speedLimitKb.toLong() * 1024
+}
+
+/** App-wide settings, kept in settings.json next to (not inside) pairs.json. */
+object SettingsStore {
+    private var file: File? = null
+    val settings = MutableStateFlow(AppSettings())
+
+    @Synchronized
+    fun init(ctx: Context) {
+        if (file != null) return
+        val f = File(ctx.applicationContext.filesDir, "settings.json")
+        file = f
+        if (f.exists()) {
+            try {
+                val o = JSONObject(f.readText())
+                val pc = o.optJSONObject("pc")
+                settings.value = AppSettings(
+                    pc = if (pc == null) SavedPc() else SavedPc(
+                        pc.optString("host"), pc.optString("share"), pc.optString("username"),
+                        Crypto.dec(pc.optString("password")),
+                    ),
+                    speedLimitKb = o.optInt("speedLimitKb", 0).coerceAtLeast(0),
+                )
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    @Synchronized
+    fun update(f: (AppSettings) -> AppSettings) {
+        settings.value = f(settings.value)
+        val s = settings.value
+        val o = JSONObject().apply {
+            put("pc", JSONObject().apply {
+                put("host", s.pc.host); put("share", s.pc.share); put("username", s.pc.username)
+                put("password", Crypto.enc(s.pc.password))
+            })
+            put("speedLimitKb", s.speedLimitKb)
+        }
+        val target = file ?: return
+        val tmp = File(target.parentFile, "settings.json.tmp")
+        tmp.writeText(o.toString())
+        tmp.renameTo(target)
+    }
+}
+
 /** Encrypts the SMB password with a key held in the Android Keystore. */
 object Crypto {
     private const val ALIAS = "smbsync_pw"

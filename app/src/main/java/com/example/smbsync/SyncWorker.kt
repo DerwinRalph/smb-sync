@@ -142,6 +142,7 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
     override suspend fun doWork(): Result {
         val ctx = applicationContext
         PairStore.init(ctx)
+        SettingsStore.init(ctx)
         val id = pairId
         val pair = PairStore.get(id) ?: return Result.success()
         val manual = inputData.getBoolean("manual", false)
@@ -209,7 +210,7 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
         val logger = SyncLog(PairStore.logFile(pair.id))
         logger.add(LogType.START, "${pair.mode.label} · ${if (manual) "manual" else "scheduled"}")
         var lastNotify = 0L
-        val engine = SyncEngine(pair, Smb(pair), PairStore.stateFile(pair.id), logger::add, { p ->
+        val engine = SyncEngine(pair, Smb(pair) { SettingsStore.settings.value.speedLimitBytes }, PairStore.stateFile(pair.id), logger::add, { p ->
             SyncStatus.set(pair.id, p)
             val now = System.currentTimeMillis()
             if (foreground && now - lastNotify > 1000) {

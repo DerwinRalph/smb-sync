@@ -42,8 +42,39 @@ interface Remote : Closeable {
     fun deleteEmptyDir(rel: String)
 }
 
-/** Thin wrapper over smbj for one pair's share + base folder. */
-class Smb(private val pair: SyncPair) : Remote {
+/**
+ * Keeps a transfer at or below [bytesPerSec] by sleeping when it gets ahead of schedule.
+ * 0 or less means no limit. [now] is in nanoseconds; [sleep] takes milliseconds (both swappable for tests).
+ */
+class Throttle(
+    private val bytesPerSec: Long,
+    private val now: () -> Long = System::nanoTime,
+    private val sleep: (Long) -> Unit = { Thread.sleep(it) },
+) {
+    /** The transfer starts when the throttle is made (just before the first read). */
+    private val start = if (bytesPerSec > 0) now() else 0L
+    private var sent = 0L
+
+    val limited: Boolean get() = bytesPerSec > 0
+
+    /** Read size that keeps each pause short (about 1/8 s), so Stop still reacts quickly. */
+    fun chunk(max: Int): Int = if (!limited) max else (bytesPerSec / 8).coerceIn(16L * 1024, max.toLong()).toInt()
+
+    /** Call after [n] bytes went through; returns once the average speed is back under the limit. */
+    fun onBytes(n: Long) {
+        if (!limited || n <= 0) return
+        sent += n
+        val dueNs = sent.toDouble() * 1_000_000_000.0 / bytesPerSec
+        val aheadMs = ((dueNs - (now() - start)) / 1_000_000.0).toLong()
+        if (aheadMs > 0) sleep(aheadMs)
+    }
+}
+
+/**
+ * Thin wrapper over smbj for one pair's share + base folder.
+ * [speedLimit] gives the global limit in bytes per second (0 = none), read at the start of each file.
+ */
+class Smb(private val pair: SyncPair, private val speedLimit: () -> Long = { 0L }) : Remote {
     private val client = SMBClient(
         SmbConfig.builder()
             .withTimeout(30, TimeUnit.SECONDS)
@@ -163,7 +194,8 @@ class Smb(private val pair: SyncPair) : Remote {
     override fun deleteEmptyDir(rel: String) = share.rmdir(full(rel), false)
 
     private fun copy(input: InputStream, out: OutputStream, onBytes: (Long) -> Unit, stopped: () -> Boolean) {
-        val buf = ByteArray(1 shl 20)
+        val throttle = Throttle(speedLimit())
+        val buf = ByteArray(throttle.chunk(1 shl 20))
         var total = 0L
         while (true) {
             if (stopped()) throw InterruptedIOException("Cancelled")
@@ -172,6 +204,7 @@ class Smb(private val pair: SyncPair) : Remote {
             out.write(buf, 0, n)
             total += n
             onBytes(total)
+            throttle.onBytes(n.toLong())
         }
     }
 

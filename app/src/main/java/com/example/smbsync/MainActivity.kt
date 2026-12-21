@@ -38,6 +38,18 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.materialIcon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -123,6 +135,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         PairStore.init(this)
+        SettingsStore.init(this)
         if (savedInstanceState == null) askPerms.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS, LAN_PERMISSION))
         setContent {
             val dark = isSystemInDarkTheme()
@@ -156,16 +169,211 @@ private sealed interface Screen {
     data class Log(val id: String?) : Screen
 }
 
+private enum class Tab(val label: String, val icon: ImageVector) {
+    PHOTOS("Photos", PhotoIcon),
+    FOLDERS("Folders", FolderIcon),
+    SETTINGS("Settings", Icons.Filled.Settings),
+}
+
 @Composable
 private fun App(hasStorage: Boolean, grantStorage: () -> Unit, hasLan: Boolean, grantLan: () -> Unit) {
+    var tab by rememberSaveable { mutableStateOf(Tab.FOLDERS) }
     var screen by remember { mutableStateOf<Screen>(Screen.Home) }
     BackHandler(screen != Screen.Home) { screen = Screen.Home }
+    // Edit and log screens open full screen, like before; going back returns to the tab they came from.
     when (val s = screen) {
-        Screen.Home -> HomeScreen(hasStorage, grantStorage, hasLan, grantLan, { screen = Screen.Edit(it) }, { screen = Screen.Log(it) })
-        is Screen.Edit -> EditScreen(s.id) { screen = Screen.Home }
-        is Screen.Log -> LogScreen(s.id) { screen = Screen.Home }
+        is Screen.Edit -> return EditScreen(s.id) { screen = Screen.Home }
+        is Screen.Log -> return LogScreen(s.id) { screen = Screen.Home }
+        Screen.Home -> {}
+    }
+    Scaffold(
+        bottomBar = {
+            NavigationBar {
+                Tab.entries.forEach { t ->
+                    NavigationBarItem(
+                        selected = tab == t, onClick = { tab = t },
+                        icon = { Icon(t.icon, null) }, label = { Text(t.label) },
+                    )
+                }
+            }
+        },
+        contentWindowInsets = WindowInsets(0),
+    ) { pad ->
+        Box(Modifier.fillMaxSize().padding(pad).consumeWindowInsets(pad)) {
+            when (tab) {
+                Tab.PHOTOS -> PhotosScreen()
+                Tab.FOLDERS -> HomeScreen(hasStorage, grantStorage, hasLan, grantLan, { screen = Screen.Edit(it) }, { screen = Screen.Log(it) })
+                Tab.SETTINGS -> SettingsScreen { screen = Screen.Log(null) }
+            }
+        }
     }
 }
+
+private fun pathIcon(name: String, d: String) = materialIcon(name) {
+    addPath(addPathNodes(d), fill = SolidColor(Color.Black))
+}
+
+private val FolderIcon = pathIcon(
+    "Folder", "M10,4H4c-1.1,0 -1.99,0.9 -1.99,2L2,18c0,1.1 0.9,2 2,2h16c1.1,0 2,-0.9 2,-2V8c0,-1.1 -0.9,-2 -2,-2h-8l-2,-2z",
+)
+private val PhotoIcon = pathIcon(
+    "Photo", "M21,19V5c0,-1.1 -0.9,-2 -2,-2H5c-1.1,0 -2,0.9 -2,2v14c0,1.1 0.9,2 2,2h14c1.1,0 2,-0.9 2,-2zM8.5,13.5l2.5,3.01L14.5,12l4.5,6H5l3.5,-4.5z",
+)
+
+// ---------------------------------------------------------------- Photos
+
+@Composable
+private fun PhotosScreen() {
+    Scaffold(topBar = { TopAppBar(title = { Text("Photos") }) }) { pad ->
+        Column(
+            Modifier.fillMaxSize().padding(pad).padding(32.dp),
+            verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Icon(PhotoIcon, null, Modifier.size(64.dp), tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.height(16.dp))
+            Text("Photo backup is coming", style = MaterialTheme.typography.titleLarge)
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Soon this tab will back up your camera photos and videos to your PC. Nothing here is active yet.",
+                textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Settings
+
+@Composable
+private fun SettingsScreen(onAllLogs: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val settings by SettingsStore.settings.collectAsState()
+    var pc by remember { mutableStateOf(settings.pc) }
+    var pickHost by remember { mutableStateOf(false) }
+    var pickShare by remember { mutableStateOf(false) }
+    var testing by remember { mutableStateOf(false) }
+    var testResult by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    val dirty = pc.copy(host = pc.host.trim(), share = cleanShare(pc.share), username = pc.username.trim()) != settings.pc
+
+    Scaffold(topBar = { TopAppBar(title = { Text("Settings") }) }) { pad ->
+        Column(
+            Modifier.fillMaxSize().padding(pad).imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Section("Saved PC")
+            Text(
+                "Used as the starting point when you add a folder pair. Existing pairs keep their own details.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { Field("PC name or IP address", pc.host, "e.g. 192.168.1.20") { pc = pc.copy(host = it) } }
+                Spacer(Modifier.width(8.dp))
+                OutlinedButton(onClick = { pickHost = true }) { Text("Find") }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { Field("Share name", pc.share, "tap Browse to pick") { pc = pc.copy(share = it) } }
+                Spacer(Modifier.width(8.dp))
+                OutlinedButton(onClick = { pickShare = true }) { Text("Browse") }
+            }
+            Field("Username", pc.username, "Windows account (blank = guest)") { pc = pc.copy(username = it) }
+            PasswordField(pc.password) { pc = pc.copy(password = it) }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(enabled = !testing, onClick = {
+                    testing = true
+                    testResult = null
+                    scope.launch {
+                        testResult = withContext(Dispatchers.IO) { testConnection(pc.asPair()) }
+                        testing = false
+                    }
+                }) { Text("Test connection") }
+                Spacer(Modifier.width(12.dp))
+                if (testing) CircularProgressIndicator(Modifier.height(20.dp).width(20.dp), strokeWidth = 2.dp)
+                testResult?.let { (ok, msg) ->
+                    Text(msg, color = if (ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Button(enabled = dirty, onClick = {
+                    val clean = pc.copy(host = pc.host.trim(), share = cleanShare(pc.share), username = pc.username.trim())
+                    SettingsStore.update { it.copy(pc = clean) }
+                    pc = clean
+                }) { Text("Save PC") }
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    if (dirty) "Not saved yet" else if (settings.pc.isSet) "Saved" else "No PC saved",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            Section("Speed limit")
+            Text(
+                "Caps how fast each file is sent to or received from the PC, so syncing doesn't fill your Wi-Fi. " +
+                    "Applies to every folder pair from the next file on.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Picker("Upload and download", speedLimitLabel(settings.speedLimitKb), SPEED_LIMITS_KB.map(::speedLimitLabel)) { i ->
+                SettingsStore.update { it.copy(speedLimitKb = SPEED_LIMITS_KB[i]) }
+            }
+
+            Section("Logs")
+            OutlinedButton(onClick = onAllLogs, modifier = Modifier.fillMaxWidth()) { Text("All logs") }
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+    if (pickShare) SharePicker(pc.asPair(), { share -> pc = pc.copy(share = share); testResult = null; pickShare = false }, { pickShare = false })
+    if (pickHost) HostPicker({ pc = pc.copy(host = it); testResult = null; pickHost = false }, { pickHost = false })
+}
+
+/** Signs in and reports what was found, for the "Test connection" buttons. Call off the main thread. */
+private fun testConnection(p: SyncPair): Pair<Boolean, String> = try {
+    Smb(p).use { smb ->
+        if (cleanShare(p.share).isEmpty()) {
+            smb.login()
+            val n = try { smb.listShares().size } catch (_: Exception) { -1 }
+            true to (if (n >= 0) "Login OK – $n shared folders found." else "Login OK.") +
+                " Now pick a share with Browse."
+        } else if (run { smb.connect(); smb.baseExists() }) true to "Connected – ${smb.list("").size} items in folder"
+        else true to "Connected – folder doesn't exist yet, it will be created"
+    }
+} catch (e: Exception) {
+    false to friendlyError(e)
+}
+
+@Composable
+private fun PasswordField(value: String, onChange: (String) -> Unit) {
+    var showPw by remember { mutableStateOf(false) }
+    OutlinedTextField(
+        value, onChange, Modifier.fillMaxWidth(), label = { Text("Password") },
+        singleLine = true,
+        visualTransformation = if (showPw) VisualTransformation.None else PasswordVisualTransformation(),
+        trailingIcon = { TextButton(onClick = { showPw = !showPw }) { Text(if (showPw) "Hide" else "Show") } },
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+    )
+}
+
+/** Lists the shared folders on [p]'s PC; tapping one picks it. */
+@Composable
+private fun SharePicker(p: SyncPair, onPick: (String) -> Unit, onDismiss: () -> Unit) = FolderPicker(
+    "Shared folders on the PC",
+    "",
+    { _ ->
+        if (p.host.isBlank()) throw IllegalStateException("Enter the PC address first (or tap Find).")
+        Smb(p).use { smb ->
+            try {
+                smb.login()
+                smb.listShares().sortedBy { it.lowercase() }.ifEmpty {
+                    throw IllegalStateException("This PC has no shared folders. On the PC: right-click a folder → Properties → Sharing → Share.")
+                }
+            } catch (e: IllegalStateException) {
+                throw e
+            } catch (e: Exception) {
+                throw IllegalStateException(friendlyError(e))
+            }
+        }
+    },
+    { share -> if (share.isNotEmpty()) onPick(share) else onDismiss() },
+    onDismiss,
+    pickOnTap = true,
+)
 
 // ---------------------------------------------------------------- Home
 
@@ -177,7 +385,6 @@ private fun HomeScreen(hasStorage: Boolean, grantStorage: () -> Unit, hasLan: Bo
     Scaffold(
         topBar = {
             TopAppBar(title = { Text("SMB Sync") }, actions = {
-                if (pairs.isNotEmpty()) TextButton(onClick = { onLog(null) }) { Text("All logs") }
                 if (pairs.size > 1) TextButton(onClick = { pairs.forEach { Scheduler.syncNow(ctx, it.id) } }) { Text("Sync all") }
             })
         },
@@ -335,10 +542,11 @@ private fun EditScreen(id: String?, onDone: () -> Unit) {
     val existing = remember { id?.let { PairStore.get(it) } }
     var p by remember {
         mutableStateOf(
-            existing ?: PairStore.pairs.value.lastOrNull().let { last ->
-                // Reuse the PC details from the previous pair so they don't have to be retyped.
-                SyncPair(host = last?.host ?: "", share = last?.share ?: "", username = last?.username ?: "", password = last?.password ?: "")
-            }
+            existing ?: SettingsStore.settings.value.pc.takeIf { it.isSet }?.asPair()
+                // No saved PC: reuse the PC details from the previous pair so they don't have to be retyped.
+                ?: PairStore.pairs.value.lastOrNull().let { last ->
+                    SyncPair(host = last?.host ?: "", share = last?.share ?: "", username = last?.username ?: "", password = last?.password ?: "")
+                }
         )
     }
     var pickLocal by remember { mutableStateOf(false) }
@@ -347,7 +555,6 @@ private fun EditScreen(id: String?, onDone: () -> Unit) {
     var pickShare by remember { mutableStateOf(false) }
     var excludeFrom by remember { mutableStateOf(0) } // 1 = pick on phone, 2 = pick on PC
     var excludeName by remember { mutableStateOf<String?>(null) }
-    var showPw by remember { mutableStateOf(false) }
     var testing by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
@@ -389,6 +596,13 @@ private fun EditScreen(id: String?, onDone: () -> Unit) {
             Field("Name", p.name, "e.g. Camera photos") { p = p.copy(name = it) }
 
             Section("PC (SMB share)")
+            val saved = SettingsStore.settings.collectAsState().value.pc
+            if (saved.isSet && (saved.host != p.host || saved.share != cleanShare(p.share) || saved.username != p.username || saved.password != p.password)) {
+                TextButton(onClick = {
+                    p = p.copy(host = saved.host, share = saved.share, username = saved.username, password = saved.password, remotePath = "")
+                    testResult = null
+                }) { Text("Use saved PC (${saved.host})") }
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { Field("PC name or IP address", p.host, "e.g. 192.168.1.20") { p = p.copy(host = it) } }
                 Spacer(Modifier.width(8.dp))
@@ -400,13 +614,7 @@ private fun EditScreen(id: String?, onDone: () -> Unit) {
                 OutlinedButton(onClick = { pickShare = true }) { Text("Browse") }
             }
             Field("Username", p.username, "Windows account (blank = guest)") { p = p.copy(username = it) }
-            OutlinedTextField(
-                p.password, { p = p.copy(password = it) }, Modifier.fillMaxWidth(), label = { Text("Password") },
-                singleLine = true,
-                visualTransformation = if (showPw) VisualTransformation.None else PasswordVisualTransformation(),
-                trailingIcon = { TextButton(onClick = { showPw = !showPw }) { Text(if (showPw) "Hide" else "Show") } },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-            )
+            PasswordField(p.password) { p = p.copy(password = it) }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { Field("Folder inside the share", p.remotePath, "blank = whole share") { p = p.copy(remotePath = it) } }
                 Spacer(Modifier.width(8.dp))
@@ -417,21 +625,7 @@ private fun EditScreen(id: String?, onDone: () -> Unit) {
                     testing = true
                     testResult = null
                     scope.launch {
-                        testResult = withContext(Dispatchers.IO) {
-                            try {
-                                Smb(p).use { smb ->
-                                    if (cleanShare(p.share).isEmpty()) {
-                                        smb.login()
-                                        val n = try { smb.listShares().size } catch (_: Exception) { -1 }
-                                        true to (if (n >= 0) "Login OK – $n shared folders found." else "Login OK.") +
-                                            " Now pick a share with Browse."
-                                    } else if (run { smb.connect(); smb.baseExists() }) true to "Connected – ${smb.list("").size} items in folder"
-                                    else true to "Connected – folder doesn't exist yet, it will be created"
-                                }
-                            } catch (e: Exception) {
-                                false to friendlyError(e)
-                            }
-                        }
+                        testResult = withContext(Dispatchers.IO) { testConnection(p) }
                         testing = false
                     }
                 }) { Text("Test connection") }
@@ -559,28 +753,7 @@ private fun EditScreen(id: String?, onDone: () -> Unit) {
             }
         },
     )
-    if (pickShare) FolderPicker(
-        "Shared folders on the PC",
-        "",
-        { _ ->
-            if (p.host.isBlank()) throw IllegalStateException("Enter the PC address first (or tap Find).")
-            Smb(p).use { smb ->
-                try {
-                    smb.login()
-                    smb.listShares().sortedBy { it.lowercase() }.ifEmpty {
-                        throw IllegalStateException("This PC has no shared folders. On the PC: right-click a folder → Properties → Sharing → Share.")
-                    }
-                } catch (e: IllegalStateException) {
-                    throw e
-                } catch (e: Exception) {
-                    throw IllegalStateException(friendlyError(e))
-                }
-            }
-        },
-        { share -> if (share.isNotEmpty()) { p = p.copy(share = share, remotePath = ""); testResult = null }; pickShare = false },
-        { pickShare = false },
-        pickOnTap = true,
-    )
+    if (pickShare) SharePicker(p, { share -> p = p.copy(share = share, remotePath = ""); testResult = null; pickShare = false }, { pickShare = false })
     fun addExclude(e: String) {
         if (e.isNotBlank() && e != "/" && e !in p.excludes) p = p.copy(excludes = p.excludes + e)
     }
