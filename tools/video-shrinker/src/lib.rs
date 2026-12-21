@@ -599,6 +599,9 @@ pub fn run_once(ctx: &mut Ctx, dry_run: bool) -> Result<Summary, String> {
     let swapped = read_swapped(&ctx.src);
     let arrived = read_arrived(&ctx.src);
     if !dry_run {
+        recycle_phone_deletes(&ctx.src, &mut *ctx.log);
+    }
+    if !dry_run {
         for rel in &swapped {
             let copy = ctx.out.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
             if copy.is_file() {
@@ -935,6 +938,47 @@ pub fn lock(dir: &Path) -> Result<Lock, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_deletes_go_back_home_then_to_the_recycle_bin() {
+        let t = std::env::temp_dir().join(format!("shrinktest-recycle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        let held = t.join(APP_DIR).join("deleted").join("Camera");
+        fs::create_dir_all(&held).unwrap();
+        fs::create_dir_all(t.join("Camera")).unwrap();
+        fs::write(held.join("a.jpg"), "a").unwrap();
+        fs::write(held.join("b.jpg"), "b").unwrap();
+        fs::write(t.join("Camera").join("b.jpg"), "a new b").unwrap(); // something else took b's place
+        fs::write(t.join("Camera").join("keep.jpg"), "k").unwrap();
+        fs::write(
+            t.join(APP_DIR).join("deleted.tsv"),
+            ".smbsync/deleted/Camera/a.jpg\t1\tCamera/a.jpg\n.smbsync/deleted/Camera/b.jpg\t1\tCamera/b.jpg\nCamera/keep.jpg\t1\tCamera/keep.jpg\n",
+        )
+        .unwrap();
+        let mut lines = Vec::new();
+        // A stand-in bin that records what it got (so tests leave nothing in the real Recycle Bin).
+        let got = std::cell::RefCell::new(Vec::new());
+        let n = recycle_with(&t, &mut |m: &str| lines.push(m.to_string()), &|p: &Path| {
+            got.borrow_mut().push(p.strip_prefix(&t).unwrap().to_string_lossy().replace('\\', "/"));
+            fs::remove_file(p).is_ok()
+        });
+        assert_eq!(*got.borrow(), vec!["Camera/a.jpg".to_string(), ".smbsync/deleted/Camera/b.jpg".to_string()]);
+        assert_eq!(n, 2, "{lines:?}");
+        assert!(!t.join("Camera").join("a.jpg").exists());
+        assert_eq!(fs::read_to_string(t.join("Camera").join("b.jpg")).unwrap(), "a new b");
+        assert!(t.join("Camera").join("keep.jpg").exists(), "a line outside .smbsync/deleted is never acted on");
+        assert!(!held.exists());
+        assert_eq!(fs::read_to_string(t.join(APP_DIR).join("deleted.tsv")).unwrap(), "");
+        fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn shell_paths_drop_the_long_path_prefix() {
+        let p = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let w = String::from_utf16(&shell_path(&p)).unwrap();
+        assert!(!w.starts_with(r"\\?\") && w.chars().nth(1) == Some(':'), "{w}");
+        assert!(has_recycle_bin(&p));
+    }
 
     #[test]
     fn reads_arrived_list() {
@@ -1769,6 +1813,16 @@ pub fn cli(args: &[String], console: bool) -> i32 {
                             folders.push(l);
                         }
                     }
+                } else if src.join(APP_DIR).join(MARKER).is_file() {
+                    // Shrinking is off here, but deletes from the phone still go to the Recycle Bin.
+                    if let Ok(l) = layout(&src, None) {
+                        let lp = l.state.join("shrinker.log");
+                        recycle_phone_deletes(&l.src, &mut |m: &str| {
+                            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&lp) {
+                                let _ = writeln!(f, "{} {m}", stamp());
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -1815,6 +1869,100 @@ pub fn read_swapped(src: &Path) -> std::collections::HashSet<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Files deleted on the phone: the phone moves them into `<backup>\.smbsync\deleted` (listed in `deleted.tsv`
+/// as "held path<TAB>time<TAB>original path"). Each is put back where it was and sent to the Windows Recycle
+/// Bin from there, so "Restore" puts it back in its own folder. Not on drives without a Recycle Bin (USB,
+/// network): those stay in `.smbsync\deleted`, which the phone empties later. Returns how many were recycled.
+pub fn recycle_phone_deletes(src: &Path, log: &mut dyn FnMut(&str)) -> usize {
+    if !has_recycle_bin(src) {
+        return 0;
+    }
+    recycle_with(src, log, &to_recycle_bin)
+}
+
+fn recycle_with(src: &Path, log: &mut dyn FnMut(&str), bin: &dyn Fn(&Path) -> bool) -> usize {
+    let list = src.join(APP_DIR).join("deleted.tsv");
+    let Ok(text) = fs::read_to_string(&list) else { return 0 };
+    if text.trim().is_empty() {
+        return 0;
+    }
+    let safe = |r: &str| !r.is_empty() && !r.split('/').any(|p| p == ".." || p.is_empty());
+    let mut keep = Vec::new();
+    let mut n = 0;
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let p: Vec<&str> = line.split('\t').collect();
+        let (held, orig) = (p[0].trim(), p.get(2).map(|s| s.trim()).unwrap_or(""));
+        if !safe(held) || !held.starts_with(".smbsync/deleted/") {
+            continue; // not ours: forget the line, touch nothing
+        }
+        let held_path = src.join(held.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if !held_path.is_file() {
+            continue; // already gone
+        }
+        let orig_path = if safe(orig) { Some(src.join(orig.replace('/', std::path::MAIN_SEPARATOR_STR))) } else { None };
+        // Back to its own folder first (unless something else is there now), then to the Recycle Bin.
+        let from = match &orig_path {
+            Some(o) if !o.exists() && o.parent().is_some_and(|d| d.is_dir()) && fs::rename(&held_path, o).is_ok() => o.clone(),
+            _ => held_path.clone(),
+        };
+        if bin(&from) {
+            n += 1;
+            log(&format!("recycled {} (deleted on the phone)", if from == held_path { held } else { orig }));
+        } else {
+            if from != held_path {
+                let _ = fs::rename(&from, &held_path);
+            }
+            keep.push(line.to_string());
+        }
+    }
+    let _ = if keep.is_empty() { fs::write(&list, "") } else { fs::write(&list, keep.join("\n") + "\n") };
+    remove_empty_dirs(&src.join(APP_DIR).join("deleted"));
+    n
+}
+
+fn remove_empty_dirs(dir: &Path) {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            if e.path().is_dir() {
+                remove_empty_dirs(&e.path());
+                let _ = fs::remove_dir(e.path());
+            }
+        }
+    }
+}
+
+/// Windows path without the `\\?\` prefix (the shell's file functions don't take it).
+fn shell_path(p: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let s = p.as_os_str().to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    std::ffi::OsStr::new(s).encode_wide().collect()
+}
+
+/// Only local fixed drives have a Recycle Bin; elsewhere "recycle" would delete for good.
+fn has_recycle_bin(p: &Path) -> bool {
+    let root: Vec<u16> = shell_path(p).into_iter().take(3).chain([0]).collect();
+    unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) == 3 } // DRIVE_FIXED
+}
+
+fn to_recycle_bin(p: &Path) -> bool {
+    use windows_sys::Win32::UI::Shell::*;
+    let mut from = shell_path(p);
+    from.extend([0, 0]); // the list ends with two NULs
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: std::ptr::null_mut(),
+        wFunc: FO_DELETE,
+        pFrom: from.as_ptr(),
+        pTo: std::ptr::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16,
+        fAnyOperationsAborted: 0,
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: std::ptr::null(),
+    };
+    let r = unsafe { SHFileOperationW(&mut op) };
+    r == 0 && op.fAnyOperationsAborted == 0 && !p.exists()
 }
 
 /// Files the phone has just finished copying in, from `<backup>\.smbsync\arrived.tsv`

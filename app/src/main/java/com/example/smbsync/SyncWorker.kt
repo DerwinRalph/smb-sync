@@ -353,9 +353,9 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             // New files on the PC, or copies the phone has now (the PC deletes those): tell it straight away.
             val alreadyAsked = r.sent > 0 && SettingsStore.settings.value.photos.freeSpace
             val p = SettingsStore.settings.value.photos
-            if (((r.sent > 0 && !alreadyAsked) || (swap?.swapped ?: 0) > 0) && p.shrinkVideos && !p.shrinkPaused) {
-                askPcToShrink(settings, ps, logger)
-            }
+            val askShrink = ((r.sent > 0 && !alreadyAsked) || (swap?.swapped ?: 0) > 0) && p.shrinkVideos && !p.shrinkPaused
+            // Files deleted here wait in .smbsync/deleted until the PC app moves them to its Recycle Bin.
+            if (askShrink || (dels?.onPc ?: 0) > 0) askPcToShrink(settings, ps, logger)
         } catch (e: SyncAbort) {
             ok = false
             msg = e.message ?: "Stopped"

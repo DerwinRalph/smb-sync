@@ -658,7 +658,7 @@ private fun PhotoBackupSettings() {
         if (v) askDeletes = true else save { it.copy(syncDeletes = false, heldDeletes = 0) }
     }
     if (ps.syncDeletes) {
-        ChoiceRow("Keep deleted files for", deletedKeepLabel(ps.deletedKeepDays), DELETED_KEEP_DAYS.map(::deletedKeepLabel)) { i ->
+        ChoiceRow("Keep files deleted on PC for", deletedKeepLabel(ps.deletedKeepDays), DELETED_KEEP_DAYS.map(::deletedKeepLabel)) { i ->
             save { it.copy(deletedKeepDays = DELETED_KEEP_DAYS[i]) }
         }
         if (ps.heldDeletes > 0) SettingRow("Delete ${ps.heldDeletes} files", "Held: too many at once. Tap to delete them") { confirmHeld = true }
@@ -666,7 +666,7 @@ private fun PhotoBackupSettings() {
     if (askDeletes) AlertDialog(
         onDismissRequest = { askDeletes = false },
         title = { Text("Sync deletions?") },
-        text = { Text("Deleting a photo or video on the phone deletes it on the PC, and the other way round. Deleted files stay in a trash on each side for ${deletedKeepLabel(ps.deletedKeepDays)}.") },
+        text = { Text("Deleting a photo or video on the phone deletes it on the PC, and the other way round. Files deleted on the phone go to the PC's Recycle Bin. Files deleted on the PC stay in this app's trash for ${deletedKeepLabel(ps.deletedKeepDays)}.") },
         confirmButton = { TextButton(onClick = { askDeletes = false; save { it.copy(syncDeletes = true) } }) { Text("Turn on") } },
         dismissButton = { TextButton(onClick = { askDeletes = false }) { Text("Cancel") } },
     )
