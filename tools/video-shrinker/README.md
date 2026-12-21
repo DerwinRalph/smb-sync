@@ -23,6 +23,11 @@ at most 1080p) before it gets its real name.
 result, and the copy's size and SHA-256. The phone uses it to prove its file is the same original before
 swapping. `output\.shrinker\shrinker.log` is the activity log.
 
+`output\.shrinker\status.json` is rewritten every 2 s while working (every 10 s when idle): current video,
+progress, speed, time left, queue, totals saved, the last log lines, and PC load (CPU, RAM, GPU, VRAM, disk).
+The SMB Sync app's Photos tab shows it live when the output folder is shared; it shows "Not running" once the
+file is more than 45 s old.
+
 ## Safety
 
 - Refuses to start if the output folder is inside the source folder, or the other way round.
