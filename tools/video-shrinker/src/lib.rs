@@ -495,11 +495,19 @@ pub fn run_once(ctx: &mut Ctx, dry_run: bool) -> Result<Summary, String> {
         return Ok(sum);
     }
     let total = todo.len();
+    let mut items: Vec<live::PassItem> = todo
+        .iter()
+        .map(|f| live::PassItem { file: f.rel.clone(), state: "waiting".into(), from: f.size, ..Default::default() })
+        .collect();
     for (i, f) in todo.iter().enumerate() {
         if (ctx.stop)() {
             break;
         }
+        items[i].state = "working".into();
+        let window = live::pass_window(&items, i);
         ctx.live(|s| {
+            s.pass = window;
+            s.pass_done = i;
             s.queue = total - i;
             s.pass_total = total;
             s.state = "checking".into();
@@ -512,6 +520,19 @@ pub fn run_once(ctx: &mut Ctx, dry_run: bool) -> Result<Summary, String> {
             s.file_seconds = 0.0;
         });
         let e = process(ctx, f);
+        match &e {
+            Some(e) => {
+                items[i].state = e.status.clone();
+                items[i].to = e.out_size;
+                items[i].reason = e.reason.clone();
+            }
+            None => items[i].state = "later".into(),
+        }
+        let window = live::pass_window(&items, i);
+        ctx.live(|s| {
+            s.pass = window;
+            s.pass_done = i + 1;
+        });
         match e {
             Some(e) => {
                 match e.status.as_str() {
@@ -535,6 +556,8 @@ pub fn run_once(ctx: &mut Ctx, dry_run: bool) -> Result<Summary, String> {
         }
     }
     ctx.live(|s| {
+        s.pass.clear();
+        s.pass_done = 0;
         s.queue = 0;
         s.file.clear();
         s.file_size = 0;

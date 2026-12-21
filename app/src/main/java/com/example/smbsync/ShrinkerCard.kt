@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -38,6 +39,9 @@ data class ShrinkerStatus(
     val shrunk: Int,
     val originalBytes: Long,
     val copyBytes: Long,
+    /** Videos around the current one in this pass, and how many of the pass are finished. */
+    val pass: List<PassItem>,
+    val passDone: Int,
 ) {
     val working: Boolean get() = state == "encoding" || state == "checking"
 
@@ -51,9 +55,28 @@ data class ShrinkerStatus(
                 shrunk = o.optJSONObject("totals")?.optInt("shrunk") ?: 0,
                 originalBytes = o.optJSONObject("totals")?.optLong("original_bytes") ?: 0,
                 copyBytes = o.optJSONObject("totals")?.optLong("copy_bytes") ?: 0,
+                pass = o.optJSONArray("pass")?.let { a ->
+                    (0 until a.length()).map { a.getJSONObject(it) }.map {
+                        PassItem(it.optString("file"), it.optString("state"), it.optLong("from"), it.optLong("to"), it.optString("reason"))
+                    }
+                } ?: emptyList(),
+                passDone = o.optInt("pass_done"),
             )
         }
     }
+}
+
+/** One video in the PC's current pass: state is waiting, working, shrunk, keep, failed or later. */
+data class PassItem(val file: String, val state: String, val from: Long, val to: Long, val reason: String) {
+    /** The PC's reason for leaving a video as it is, in two or three words. */
+    val why: String
+        get() = when {
+            reason.startsWith("slow-motion") -> "slow motion"
+            reason.startsWith("already") -> "already small"
+            reason.startsWith("BT.2020") -> "unknown colours"
+            reason.contains("would only save") -> "wouldn't save much"
+            else -> reason.take(40)
+        }
 }
 
 /** One video the PC has made a smaller copy of. */
@@ -115,18 +138,50 @@ fun ShrinkerPanel(backup: SyncPair, active: Boolean) {
         if (s.shrunk > 0) ShrunkSummary(backup, s)
         return
     }
+    val cs = MaterialTheme.colorScheme
+    val total = s.passTotal.coerceAtLeast(1)
     Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
         Text(
-            "Shrinking " + s.file.substringAfterLast('/') + if (s.hdr) " · HDR" else "",
-            style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+            "Shrinking ${(s.passDone + 1).coerceAtMost(total)} of $total",
+            style = MaterialTheme.typography.bodyMedium,
         )
         Spacer(Modifier.height(4.dp))
-        LinearProgressIndicator(progress = { s.progress.toFloat() }, modifier = Modifier.fillMaxWidth())
-        Spacer(Modifier.height(4.dp))
-        val bits = mutableListOf("${(s.progress * 100).toInt()}%")
-        if (s.etaSecs > 0) bits += "${fmtSecs(s.etaSecs)} left"
-        if (s.passTotal > 1) bits += "${s.passTotal - s.queue + 1} of ${s.passTotal}"
-        Text(bits.joinToString(" · "), style = small, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        // Overall: finished videos plus the share of the current one.
+        LinearProgressIndicator(
+            progress = { ((s.passDone + s.progress) / total).toFloat().coerceIn(0f, 1f) },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(6.dp))
+        val green = androidx.compose.ui.graphics.Color(0xFF2E7D32)
+        s.pass.forEach { p ->
+            val name = p.file.substringAfterLast('/')
+            val (mark, right, color) = when (p.state) {
+                "working" -> Triple(
+                    "▸", "${(s.progress * 100).toInt()}%" + if (s.etaSecs > 0) " · ${fmtSecs(s.etaSecs)} left" else "",
+                    cs.onSurface,
+                )
+                "shrunk" -> Triple("✓", "${fmtBytes(p.from)} → ${fmtBytes(p.to)}", green)
+                "keep" -> Triple("–", "skipped · ${p.why}", cs.onSurfaceVariant)
+                "failed" -> Triple("!", "failed", cs.error)
+                "later" -> Triple("·", "next time", cs.onSurfaceVariant)
+                else -> Triple("·", "waiting", cs.onSurfaceVariant)
+            }
+            androidx.compose.foundation.layout.Row(
+                Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+            ) {
+                Text(mark, Modifier.width(18.dp), color = color, style = small)
+                Text(
+                    name + if (p.state == "working" && s.hdr) " · HDR" else "", Modifier.weight(1f),
+                    style = small, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+                    fontWeight = if (p.state == "working") androidx.compose.ui.text.font.FontWeight.Medium else null,
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(right, style = small, color = color)
+            }
+        }
+        val hidden = total - s.pass.size
+        if (hidden > 0) Text("+ $hidden more", style = small, color = cs.onSurfaceVariant)
     }
 }
 

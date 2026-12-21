@@ -32,6 +32,24 @@ pub struct Done {
     pub at: u64,
 }
 
+/// One video in the current pass, for the phone's progress list.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct PassItem {
+    pub file: String,
+    /// "waiting", "working", "shrunk", "keep", "failed" or "later" (changed while working; retried next pass).
+    pub state: String,
+    pub from: u64,
+    pub to: u64,
+    pub reason: String,
+}
+
+/// The part of a pass worth showing: the last few finished videos, the one being worked on, the next few.
+pub fn pass_window(items: &[PassItem], current: usize) -> Vec<PassItem> {
+    let start = current.saturating_sub(4);
+    let end = (current + 5).min(items.len());
+    items[start.min(end)..end].to_vec()
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Status {
     pub version: u32,
@@ -59,6 +77,9 @@ pub struct Status {
     pub recent: Vec<String>,
     /// The last few finished videos in this folder, newest first.
     pub done: Vec<Done>,
+    /// Around the current video of this pass (see [`pass_window`]), and how many of the pass are finished.
+    pub pass: Vec<PassItem>,
+    pub pass_done: usize,
 }
 
 /// One status file to keep up to date, with the totals of its own backup folder.
@@ -226,6 +247,16 @@ mod tests {
         assert_eq!((f[0].1.state.as_str(), f[0].1.file.as_str(), f[0].1.totals.shrunk), ("encoding", "Camera/x.mp4", 0));
         assert_eq!((f[1].1.state.as_str(), f[1].1.file.as_str(), f[1].1.totals.shrunk), ("idle", "", 7));
         assert_eq!((f[0].1.done.len(), f[1].1.done[0].file.as_str()), (0, "Camera/y.mp4"));
+    }
+
+    #[test]
+    fn pass_window_around_current() {
+        let items: Vec<PassItem> = (0..12).map(|i| PassItem { file: format!("v{i}"), ..Default::default() }).collect();
+        let names = |v: Vec<PassItem>| v.into_iter().map(|p| p.file).collect::<Vec<_>>();
+        assert_eq!(names(pass_window(&items, 0)), vec!["v0", "v1", "v2", "v3", "v4"]);
+        assert_eq!(names(pass_window(&items, 6)), vec!["v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10"]);
+        assert_eq!(names(pass_window(&items, 11)), vec!["v7", "v8", "v9", "v10", "v11"]);
+        assert!(pass_window(&[], 0).is_empty());
     }
 
     #[test]
