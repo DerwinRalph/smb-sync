@@ -64,6 +64,11 @@ fn full_pass_on_generated_videos() {
     // HLG like a Samsung HDR clip. hevc_nvenc ignores -color_trc, so the tags are set on the frames.
     make(&cam.join("hdr.mp4"), "3840x2160", "hevc_nvenc", "60M",
         &["-vf", "setparams=color_trc=arib-std-b67:color_primaries=bt2020:colorspace=bt2020nc", "-pix_fmt", "p010le"]);
+    // PQ (HDR10) too, and BT.2020 with no HDR tag, which must be left alone.
+    make(&cam.join("hdr-pq.mp4"), "2160x3840", "hevc_nvenc", "60M",
+        &["-vf", "setparams=color_trc=smpte2084:color_primaries=bt2020:colorspace=bt2020nc", "-pix_fmt", "p010le"]);
+    make(&cam.join("wide-untagged.mp4"), "3840x2160", "hevc_nvenc", "60M",
+        &["-vf", "setparams=color_primaries=bt2020:colorspace=bt2020nc", "-pix_fmt", "p010le"]);
     make(&cam.join("slowmo.mp4"), "1920x1080", "hevc_nvenc", "40M",
         &["-metadata", "com.android.capture.fps=240.000000", "-movflags", "use_metadata_tags"]);
     make(&cam.join("small.mp4"), "1920x1080", "hevc_nvenc", "4M", &[]);
@@ -78,11 +83,11 @@ fn full_pass_on_generated_videos() {
 
     // Dry run writes nothing.
     let dry = run_once(&mut Ctx { cfg: &cfg, src: s.clone(), out: o.clone(), log: &mut log, stop: &stop }, true).unwrap();
-    assert_eq!(dry.to_do.len(), 5);
+    assert_eq!(dry.to_do.len(), 7);
     assert!(!manifest_path(&o).exists());
 
     let sum = run_once(&mut Ctx { cfg: &cfg, src: s.clone(), out: o.clone(), log: &mut log, stop: &stop }, false).unwrap();
-    assert_eq!((sum.shrunk, sum.kept, sum.failed), (2, 3, 0));
+    assert_eq!((sum.shrunk, sum.kept, sum.failed), (4, 3, 0));
 
     // The originals are untouched, byte for byte, and nothing was added next to them.
     assert_eq!(snapshot(&src), before);
@@ -90,7 +95,9 @@ fn full_pass_on_generated_videos() {
     let m = load_manifest(&manifest_path(&o));
     assert_eq!(m["Camera/4k.mp4"].status, "shrunk");
     assert_eq!(m["Camera/portrait-1080-h264.mp4"].status, "shrunk");
-    assert_eq!(m["Camera/hdr.mp4"].reason, "HDR video");
+    assert_eq!(m["Camera/hdr.mp4"].status, "shrunk");
+    assert_eq!(m["Camera/hdr-pq.mp4"].status, "shrunk");
+    assert_eq!(m["Camera/wide-untagged.mp4"].reason, "BT.2020 colours without an HDR tag");
     assert_eq!(m["Camera/slowmo.mp4"].reason, "slow-motion video");
     assert_eq!(m["Camera/small.mp4"].reason, "already 1080p HEVC");
     assert!(!m.contains_key("Camera/.temp-arriving.mp4"));
@@ -106,6 +113,7 @@ fn full_pass_on_generated_videos() {
         assert_eq!(mtime_ms(&cm), mtime_ms(&orig), "copy keeps the original's date");
         assert!(cm.len() < orig.len() * 8 / 10);
         assert_eq!(m[&format!("Camera/{name}")].out_sha256, sha256_file(&copy).unwrap());
+        assert_eq!(p.transfer.is_empty() || p.transfer == "bt709", true, "SDR copy stays SDR: {}", p.transfer);
         // Audio copied, recording date kept.
         let meta = Command::new("ffprobe")
             .args(["-v", "error", "-show_entries", "format_tags=creation_time:stream=codec_type", "-of", "csv=p=0"])
@@ -116,9 +124,16 @@ fn full_pass_on_generated_videos() {
         assert!(meta.contains("audio"), "{meta}");
         assert!(meta.contains("2026-08-19T10:00:00"), "{meta}");
     }
-    // No leftover temp files, and only the two copies were written.
+    // HDR copies stay HDR: 10-bit, BT.2020, same transfer, at most 1080p.
+    for (name, transfer, w, h) in [("hdr.mp4", HLG, 1920, 1080), ("hdr-pq.mp4", PQ, 1080, 1920)] {
+        let q = probe(&cfg, &o.join("Camera").join(name)).unwrap();
+        assert_eq!((q.width, q.height), (w, h), "{name}");
+        assert_eq!((q.transfer.as_str(), q.primaries.as_str()), (transfer, "bt2020"), "{name}");
+        assert_eq!(q.pix_fmt, "yuv420p10le", "{name}");
+    }
+    // No leftover temp files, and only the four copies were written.
     let outs: Vec<_> = snapshot(&o).into_iter().map(|x| x.0).filter(|p| !p.starts_with(STATE_DIR)).collect();
-    assert_eq!(outs.len(), 2, "{outs:?}");
+    assert_eq!(outs.len(), 4, "{outs:?}");
 
     // Second pass: nothing to do.
     let again = run_once(&mut Ctx { cfg: &cfg, src: s.clone(), out: o.clone(), log: &mut log, stop: &stop }, false).unwrap();

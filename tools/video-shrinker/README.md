@@ -9,7 +9,8 @@ its big videos for these copies; the originals stay on the PC.
 | Video | Result |
 |---|---|
 | 4K, 1440p, or 1080p at a high bitrate | 1080p HEVC copy (kept only if it is at least 20 % smaller) |
-| HDR (HLG / PQ / BT.2020 colours) | left as it is |
+| HDR (HLG or PQ) | 1080p **10-bit HDR** copy (Main10, same HDR tags); checked to still be HDR before it is kept |
+| BT.2020 colours without an HDR tag | left as it is |
 | Slow motion (captured above 60 fps) | left as it is |
 | Already 1080p HEVC at 12 Mbit/s or less | left as it is |
 | Names starting with a dot (Samsung `.temp-…`, `.trashed-…`) | ignored |

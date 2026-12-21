@@ -144,6 +144,7 @@ pub struct Probe {
     pub codec: String,
     pub transfer: String,
     pub primaries: String,
+    pub pix_fmt: String,
     pub capture_fps: Option<f64>,
     pub duration: f64,
     pub bitrate: Option<u64>,
@@ -164,6 +165,7 @@ pub fn parse_probe(json: &str) -> Result<Probe, String> {
         codec: vs["codec_name"].as_str().unwrap_or("").to_string(),
         transfer: vs["color_transfer"].as_str().unwrap_or("").to_string(),
         primaries: vs["color_primaries"].as_str().unwrap_or("").to_string(),
+        pix_fmt: vs["pix_fmt"].as_str().unwrap_or("").to_string(),
         capture_fps: tag("com.android.capture.fps").and_then(|s| s.parse().ok()),
         duration: fmt["duration"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0.0),
         bitrate: fmt["bit_rate"].as_str().and_then(|s| s.parse().ok()),
@@ -184,28 +186,34 @@ pub fn probe(cfg: &Config, path: &Path) -> Result<Probe, String> {
 
 #[derive(Debug, PartialEq)]
 pub enum Decision {
-    Encode,
+    /// Make a 1080p copy. `Some(transfer)` for HDR: the copy stays 10-bit HDR with that transfer.
+    Encode(Option<String>),
     Keep(String),
 }
 
-/// Which videos get a 1080p copy. HDR and slow motion are left alone; so are videos that are already small.
+pub const HLG: &str = "arib-std-b67";
+pub const PQ: &str = "smpte2084";
+
+/// Which videos get a 1080p copy. HDR (HLG or PQ) gets a 10-bit HDR copy; slow motion is left alone, and
+/// so are videos that are already small or whose colours can't be told for sure.
 pub fn decide(p: &Probe) -> Decision {
-    let t = p.transfer.as_str();
-    // BT.2020 colours without a transfer tag are treated as HDR too: better to keep one video too many.
-    if t == "arib-std-b67" || t == "smpte2084" || p.primaries == "bt2020" {
-        return Decision::Keep("HDR video".into());
-    }
     if p.capture_fps.map_or(false, |f| f > 60.5) {
         return Decision::Keep("slow-motion video".into());
     }
     if p.width == 0 || p.height == 0 || p.duration <= 0.0 {
         return Decision::Keep("could not read the video's size or length".into());
     }
+    let t = p.transfer.as_str();
+    let hdr = t == HLG || t == PQ;
+    if !hdr && p.primaries == "bt2020" {
+        // Wide colours with no HDR tag: unclear how to keep the look, so leave it alone.
+        return Decision::Keep("BT.2020 colours without an HDR tag".into());
+    }
     let short_side = p.width.min(p.height);
     if short_side <= 1080 && p.codec == "hevc" && p.bitrate.map_or(false, |b| b <= 12_000_000) {
         return Decision::Keep("already 1080p HEVC".into());
     }
-    Decision::Encode
+    Decision::Encode(if hdr { Some(t.to_string()) } else { None })
 }
 
 // ------------------------------------------------------------------ manifest
@@ -254,19 +262,29 @@ pub fn append_manifest(path: &Path, e: &Entry) -> std::io::Result<()> {
 // ------------------------------------------------------------------ encoding
 
 /// The command tested on the real library (see the plan): HEVC on the GPU, at most 1080p on the short
-/// side, audio copied untouched, metadata (date, GPS) kept.
-pub fn ffmpeg_args(input: &Path, output: &Path, gpu_decode: bool) -> Vec<String> {
+/// side, audio copied untouched, metadata (date, GPS) kept. With `hdr` (the source's transfer, HLG or PQ)
+/// the copy is 10-bit Main10 with the BT.2020 / HDR tags set on the frames (hevc_nvenc ignores -color_trc).
+pub fn ffmpeg_args(input: &Path, output: &Path, gpu_decode: bool, hdr: Option<&str>) -> Vec<String> {
     let mut a: Vec<String> = vec!["-y".into(), "-hide_banner".into(), "-loglevel".into(), "error".into()];
     if gpu_decode {
         a.extend(["-hwaccel".into(), "cuda".into()]);
     }
     a.extend(["-i".into(), input.to_string_lossy().into()]);
+    let scale = "scale='if(gt(iw,ih),-2,min(1080,iw))':'if(gt(iw,ih),min(1080,ih),-2)'";
+    let vf = match hdr {
+        Some(t) => format!("{scale},setparams=color_primaries=bt2020:color_trc={t}:colorspace=bt2020nc"),
+        None => scale.to_string(),
+    };
     for s in [
         "-map", "0:v:0", "-map", "0:a?", "-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "28", "-b:v", "0",
-        "-maxrate", "12M", "-bufsize", "24M", "-vf",
-        "scale='if(gt(iw,ih),-2,min(1080,iw))':'if(gt(iw,ih),min(1080,ih),-2)'",
-        "-tag:v", "hvc1", "-c:a", "copy", "-map_metadata", "0", "-movflags", "+faststart", "-f", "mp4",
+        "-maxrate", "12M", "-bufsize", "24M", "-vf", &vf,
     ] {
+        a.push(s.into());
+    }
+    if hdr.is_some() {
+        a.extend(["-pix_fmt", "p010le", "-profile:v", "main10"].map(String::from));
+    }
+    for s in ["-tag:v", "hvc1", "-c:a", "copy", "-map_metadata", "0", "-movflags", "+faststart", "-f", "mp4"] {
         a.push(s.into());
     }
     a.push(output.to_string_lossy().into());
@@ -393,12 +411,15 @@ fn process(ctx: &mut Ctx, f: &Found) -> Option<Entry> {
             return Some(entry);
         }
     };
-    if let Decision::Keep(why) = decide(&p) {
-        entry.status = "keep".into();
-        entry.reason = why;
-        (ctx.log)(&format!("keep   {} ({})", f.rel, entry.reason));
-        return Some(entry);
-    }
+    let hdr = match decide(&p) {
+        Decision::Keep(why) => {
+            entry.status = "keep".into();
+            entry.reason = why;
+            (ctx.log)(&format!("keep   {} ({})", f.rel, entry.reason));
+            return Some(entry);
+        }
+        Decision::Encode(hdr) => hdr,
+    };
 
     let target = ctx.out.join(f.rel.replace('/', std::path::MAIN_SEPARATOR_STR));
     let dir = target.parent().unwrap().to_path_buf();
@@ -408,12 +429,15 @@ fn process(ctx: &mut Ctx, f: &Found) -> Option<Entry> {
     }
     let tmp = dir.join(format!(".{}.part.mp4", target.file_name().unwrap().to_string_lossy()));
     let started = std::time::Instant::now();
-    (ctx.log)(&format!("encode {} ({}x{} {}, {:.1} MB)", f.rel, p.width, p.height, p.codec, f.size as f64 / 1e6));
+    (ctx.log)(&format!(
+        "encode {} ({}x{} {}{}, {:.1} MB)",
+        f.rel, p.width, p.height, p.codec, if hdr.is_some() { " HDR" } else { "" }, f.size as f64 / 1e6
+    ));
 
     let mut err = String::new();
     let mut ok = false;
     for gpu_decode in [true, false] {
-        let res = hidden(Command::new(&ctx.cfg.ffmpeg)).args(ffmpeg_args(&f.path, &tmp, gpu_decode)).output();
+        let res = hidden(Command::new(&ctx.cfg.ffmpeg)).args(ffmpeg_args(&f.path, &tmp, gpu_decode, hdr.as_deref())).output();
         match res {
             Ok(o) if o.status.success() => {
                 ok = true;
@@ -442,6 +466,16 @@ fn process(ctx: &mut Ctx, f: &Found) -> Option<Entry> {
         let tol = (p.duration * 0.02).max(1.0);
         if q.codec != "hevc" {
             Err(format!("copy is {} not hevc", q.codec))
+        } else if let Some(t) = &hdr {
+            if q.transfer != *t || q.primaries != "bt2020" || !q.pix_fmt.contains("10") {
+                Err(format!("HDR copy lost its HDR ({} {} {})", q.pix_fmt, q.transfer, q.primaries))
+            } else if (q.duration - p.duration).abs() > tol {
+                Err(format!("copy is {:.1}s long, original {:.1}s", q.duration, p.duration))
+            } else if q.width.min(q.height) > 1080 {
+                Err(format!("copy is {}x{}", q.width, q.height))
+            } else {
+                Ok(q)
+            }
         } else if (q.duration - p.duration).abs() > tol {
             Err(format!("copy is {:.1}s long, original {:.1}s", q.duration, p.duration))
         } else if q.width.min(q.height) > 1080 {
@@ -570,10 +604,12 @@ mod tests {
     #[test]
     fn decisions() {
         let p = |w, h, c, t, f, b| parse_probe(&probe_json(w, h, c, t, f, b)).unwrap();
-        assert_eq!(decide(&p(3840, 2160, "hevc", "bt709", Some("30.000000"), 50_000_000)), Decision::Encode);
-        assert_eq!(decide(&p(1080, 1920, "h264", "bt709", None, 17_000_000)), Decision::Encode); // 1080p H.264 still shrinks a lot
-        assert!(matches!(decide(&p(3840, 2160, "hevc", "arib-std-b67", None, 50_000_000)), Decision::Keep(_))); // HLG HDR
-        assert!(matches!(decide(&p(3840, 2160, "hevc", "smpte2084", None, 50_000_000)), Decision::Keep(_))); // PQ HDR
+        assert_eq!(decide(&p(3840, 2160, "hevc", "bt709", Some("30.000000"), 50_000_000)), Decision::Encode(None));
+        assert_eq!(decide(&p(1080, 1920, "h264", "bt709", None, 17_000_000)), Decision::Encode(None)); // 1080p H.264 still shrinks a lot
+        assert_eq!(decide(&p(3840, 2160, "hevc", HLG, None, 50_000_000)), Decision::Encode(Some(HLG.into()))); // HLG HDR
+        assert_eq!(decide(&p(3840, 2160, "hevc", PQ, None, 50_000_000)), Decision::Encode(Some(PQ.into()))); // PQ HDR
+        assert!(matches!(decide(&p(1920, 1080, "hevc", HLG, None, 8_000_000)), Decision::Keep(_))); // small HDR stays
+        assert!(matches!(decide(&p(3840, 2160, "hevc", HLG, Some("120.000000"), 50_000_000)), Decision::Keep(_))); // HDR slow-mo
         let mut wide = p(3840, 2160, "hevc", "", None, 50_000_000);
         wide.primaries = "bt2020".into();
         assert!(matches!(decide(&wide), Decision::Keep(_))); // BT.2020 without a transfer tag
@@ -603,13 +639,17 @@ mod tests {
 
     #[test]
     fn ffmpeg_command_matches_the_tested_one() {
-        let a = ffmpeg_args(Path::new("in.mp4"), Path::new("out.mp4"), true).join(" ");
+        let a = ffmpeg_args(Path::new("in.mp4"), Path::new("out.mp4"), true, None).join(" ");
         assert!(a.contains("-hwaccel cuda -i in.mp4"));
         assert!(a.contains("-c:v hevc_nvenc -preset p5 -rc vbr -cq 28 -b:v 0 -maxrate 12M -bufsize 24M"));
         assert!(a.contains("-c:a copy -map_metadata 0 -movflags +faststart"));
         assert!(!a.contains("use_metadata_tags")); // writes the date twice
         assert!(a.ends_with("out.mp4"));
-        assert!(!ffmpeg_args(Path::new("i"), Path::new("o"), false).join(" ").contains("hwaccel"));
+        assert!(!ffmpeg_args(Path::new("i"), Path::new("o"), false, None).join(" ").contains("hwaccel"));
+        assert!(!a.contains("p010le"));
+        let h = ffmpeg_args(Path::new("i"), Path::new("o"), true, Some(HLG)).join(" ");
+        assert!(h.contains(",setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc"));
+        assert!(h.contains("-pix_fmt p010le -profile:v main10"));
     }
 }
 
