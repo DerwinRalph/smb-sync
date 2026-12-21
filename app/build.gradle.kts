@@ -17,9 +17,18 @@ android {
         versionName = "1.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        manifestPlaceholders["appLabel"] = "SMB Sync"
     }
 
     buildTypes {
+        // `gradlew assembleDebug -PtestApp` builds a separate "SMB Sync (test)" app that installs next to the
+        // real one, so new versions can be tried on a phone without touching the installed app or its pairs.
+        debug {
+            if (project.hasProperty("testApp")) {
+                applicationIdSuffix = ".test"
+                manifestPlaceholders["appLabel"] = "SMB Sync (test)"
+            }
+        }
         release {
             optimization {
                 enable = false
