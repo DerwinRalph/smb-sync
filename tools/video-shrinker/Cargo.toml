@@ -8,6 +8,7 @@ description = "Watches the photo backup folder and makes 1080p HEVC copies of vi
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+sysinfo = "0.40.5"
 
 [[bin]]
 # Console version: for --once, --dry-run and watching the log live.

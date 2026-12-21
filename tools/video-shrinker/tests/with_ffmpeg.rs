@@ -82,12 +82,18 @@ fn full_pass_on_generated_videos() {
     let stop = || false;
 
     // Dry run writes nothing.
-    let dry = run_once(&mut Ctx { cfg: &cfg, src: s.clone(), out: o.clone(), log: &mut log, stop: &stop }, true).unwrap();
+    let dry = run_once(&mut Ctx { cfg: &cfg, src: s.clone(), out: o.clone(), log: &mut log, stop: &stop, live: None }, true).unwrap();
     assert_eq!(dry.to_do.len(), 7);
     assert!(!manifest_path(&o).exists());
 
-    let sum = run_once(&mut Ctx { cfg: &cfg, src: s.clone(), out: o.clone(), log: &mut log, stop: &stop }, false).unwrap();
+    let live = live::Live::default();
+    let sum = run_once(&mut Ctx { cfg: &cfg, src: s.clone(), out: o.clone(), log: &mut log, stop: &stop, live: Some(&live) }, false).unwrap();
     assert_eq!((sum.shrunk, sum.kept, sum.failed), (4, 3, 0));
+    // Live status after the pass: totals match the manifest, nothing in progress.
+    let st = live.snapshot();
+    assert_eq!((st.totals.shrunk, st.totals.kept, st.queue), (4, 3, 0));
+    assert!(st.totals.copy_bytes < st.totals.original_bytes / 2);
+    assert_eq!(st.pass_total, 7);
 
     // The originals are untouched, byte for byte, and nothing was added next to them.
     assert_eq!(snapshot(&src), before);
@@ -136,7 +142,7 @@ fn full_pass_on_generated_videos() {
     assert_eq!(outs.len(), 4, "{outs:?}");
 
     // Second pass: nothing to do.
-    let again = run_once(&mut Ctx { cfg: &cfg, src: s.clone(), out: o.clone(), log: &mut log, stop: &stop }, false).unwrap();
+    let again = run_once(&mut Ctx { cfg: &cfg, src: s.clone(), out: o.clone(), log: &mut log, stop: &stop, live: None }, false).unwrap();
     assert_eq!((again.shrunk, again.kept, again.failed), (0, 0, 0));
 
     // A second copy of the program can't run on the same folder.

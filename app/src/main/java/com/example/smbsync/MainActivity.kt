@@ -323,6 +323,8 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
                 }
             }
 
+            ShrinkerSection(settings.pc, saved, pcReady)
+
             Section("Back up from this phone folder")
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { Field("Phone folder", ps.phoneFolder, "$storageRoot/DCIM") { ps = ps.copy(phoneFolder = it) } }
@@ -559,6 +561,69 @@ private fun LoginFields(username: String, password: String, onChange: (String, S
 
 private fun isVideoName(name: String) = name.substringAfterLast('.', "").lowercase() in
     setOf("mp4", "mov", "mkv", "webm", "3gp", "avi", "m4v")
+
+/** Live status of the PC video shrinker, or a short setup asking where its copies are shared. */
+@Composable
+private fun ShrinkerSection(pc: SavedPc, saved: PhotoSettings, pcReady: Boolean) {
+    var editing by remember { mutableStateOf(false) }
+    var share by remember(saved.shrinkerShare) { mutableStateOf(saved.shrinkerShare) }
+    var folder by remember(saved.shrinkerFolder) { mutableStateOf(saved.shrinkerFolder) }
+    var pickShare by remember { mutableStateOf(false) }
+    var pickFolder by remember { mutableStateOf(false) }
+    if (saved.shrinkerShare.isNotBlank() && !editing) {
+        ShrinkerCard(pc, saved.shrinkerShare, saved.shrinkerFolder)
+        TextButton(onClick = { editing = true }) { Text("Change shrinker folder") }
+        return
+    }
+    if (!pcReady) return
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("PC video shrinker", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "To watch the shrinker on your PC from here, pick the shared folder it writes its 1080p copies to " +
+                    "(its \"output\" folder).",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { Field("Share", share, "e.g. Backup 1080p") { share = it } }
+                Spacer(Modifier.width(8.dp))
+                OutlinedButton(onClick = { pickShare = true }) { Text("Browse") }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { Field("Folder inside it", folder, "blank = the share itself") { folder = it } }
+                Spacer(Modifier.width(8.dp))
+                OutlinedButton(enabled = share.isNotBlank(), onClick = { pickFolder = true }) { Text("Browse") }
+            }
+            Row {
+                Button(enabled = share.isNotBlank(), onClick = {
+                    SettingsStore.update { it.copy(photos = it.photos.copy(shrinkerShare = cleanShare(share), shrinkerFolder = cleanPath(folder))) }
+                    editing = false
+                }) { Text("Show status") }
+                if (editing) {
+                    Spacer(Modifier.width(8.dp))
+                    TextButton(onClick = { editing = false }) { Text("Cancel") }
+                }
+            }
+        }
+    }
+    if (pickShare) SharePicker(pc.asPair(), { share = it; folder = ""; pickShare = false }, { pickShare = false })
+    if (pickFolder) FolderPicker(
+        "Shrinker output folder",
+        cleanPath(folder),
+        { rel ->
+            Smb(pc.asPair().copy(share = cleanShare(share))).use { smb ->
+                try {
+                    smb.connect()
+                    smb.list(rel).filter { it.dir }.map { it.name }.sortedBy { it.lowercase() }
+                } catch (e: Exception) {
+                    throw IllegalStateException(friendlyError(e))
+                }
+            }
+        },
+        { rel -> folder = rel; pickFolder = false },
+        { pickFolder = false },
+    )
+}
 
 /** One file in the backup preview: thumbnail, name, folder and size. Tapping opens it in the phone's viewer. */
 @Composable

@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub mod live;
+
 pub const STATE_DIR: &str = ".shrinker";
 
 // ------------------------------------------------------------------ config
@@ -292,7 +294,7 @@ pub fn ffmpeg_args(input: &Path, output: &Path, gpu_decode: bool, hdr: Option<&s
 }
 
 #[cfg(windows)]
-fn hidden(mut c: Command) -> Command {
+pub(crate) fn hidden(mut c: Command) -> Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
@@ -301,11 +303,11 @@ fn hidden(mut c: Command) -> Command {
 }
 
 #[cfg(not(windows))]
-fn hidden(c: Command) -> Command {
+pub(crate) fn hidden(c: Command) -> Command {
     c
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
@@ -322,6 +324,33 @@ pub struct Ctx<'a> {
     pub out: PathBuf,
     pub log: &'a mut dyn FnMut(&str),
     pub stop: &'a dyn Fn() -> bool,
+    /// Live status for the phone; `None` in tests that don't need it.
+    pub live: Option<&'a live::Live>,
+}
+
+impl Ctx<'_> {
+    fn live(&self, f: impl FnOnce(&mut live::Status)) {
+        if let Some(l) = self.live {
+            l.update(f);
+        }
+    }
+}
+
+/// Counts and sizes over everything in the manifest, for the phone's "saved so far".
+pub fn totals(m: &HashMap<String, Entry>) -> live::Totals {
+    let mut t = live::Totals::default();
+    for e in m.values() {
+        match e.status.as_str() {
+            "shrunk" => {
+                t.shrunk += 1;
+                t.original_bytes += e.src_size;
+                t.copy_bytes += e.out_size;
+            }
+            "keep" => t.kept += 1,
+            _ => t.failed += 1,
+        }
+    }
+    t
 }
 
 /// What a pass would do or did.
@@ -342,10 +371,12 @@ pub fn run_once(ctx: &mut Ctx, dry_run: bool) -> Result<Summary, String> {
     let done = load_manifest(&mpath);
     let mut sum = Summary::default();
     let now = now_ms();
+    ctx.live(|s| {
+        s.state = "scanning".into();
+        s.totals = totals(&done);
+    });
+    let mut todo = Vec::new();
     for f in find_videos(&ctx.src) {
-        if (ctx.stop)() {
-            break;
-        }
         if let Some(e) = done.get(&f.rel) {
             if e.src_size == f.size && e.src_mtime == f.mtime {
                 continue; // already handled this exact version
@@ -355,11 +386,30 @@ pub fn run_once(ctx: &mut Ctx, dry_run: bool) -> Result<Summary, String> {
             sum.waiting += 1;
             continue;
         }
-        if dry_run {
-            sum.to_do.push(f.rel.clone());
-            continue;
+        todo.push(f);
+    }
+    if dry_run {
+        sum.to_do = todo.into_iter().map(|f| f.rel).collect();
+        return Ok(sum);
+    }
+    let total = todo.len();
+    for (i, f) in todo.iter().enumerate() {
+        if (ctx.stop)() {
+            break;
         }
-        let e = process(ctx, &f);
+        ctx.live(|s| {
+            s.queue = total - i;
+            s.pass_total = total;
+            s.state = "checking".into();
+            s.file = f.rel.clone();
+            s.file_size = f.size;
+            s.progress = 0.0;
+            s.speed = 0.0;
+            s.eta_secs = 0;
+            s.hdr = false;
+            s.file_seconds = 0.0;
+        });
+        let e = process(ctx, f);
         match e {
             Some(e) => {
                 match e.status.as_str() {
@@ -371,11 +421,66 @@ pub fn run_once(ctx: &mut Ctx, dry_run: bool) -> Result<Summary, String> {
                     _ => sum.failed += 1,
                 }
                 append_manifest(&mpath, &e).map_err(|err| format!("can't write manifest: {err}"))?;
+                let t = totals(&load_manifest(&mpath));
+                ctx.live(|s| s.totals = t);
             }
             None => sum.waiting += 1,
         }
     }
+    ctx.live(|s| {
+        s.queue = 0;
+        s.file.clear();
+        s.file_size = 0;
+        s.file_seconds = 0.0;
+        s.progress = 0.0;
+        s.speed = 0.0;
+        s.eta_secs = 0;
+        s.hdr = false;
+    });
     Ok(sum)
+}
+
+/// Runs ffmpeg, reporting progress from its `-progress` output. Returns the last error line on failure.
+fn run_ffmpeg(ctx: &mut Ctx, args: Vec<String>, seconds: f64) -> Result<(), String> {
+    use std::io::BufReader;
+    use std::process::Stdio;
+    let mut full = vec!["-nostats".to_string(), "-progress".into(), "pipe:1".into()];
+    full.extend(args);
+    let mut child = hidden(Command::new(&ctx.cfg.ffmpeg))
+        .args(&full)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("can't run ffmpeg: {e}"))?;
+    let stderr = child.stderr.take().unwrap();
+    let err_reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = BufReader::new(stderr).read_to_string(&mut s);
+        s
+    });
+    let (mut done_secs, mut speed) = (0.0, 0.0);
+    for line in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+        if live::parse_progress_line(&line, &mut done_secs, &mut speed) {
+            let frac = if seconds > 0.0 { (done_secs / seconds).clamp(0.0, 1.0) } else { 0.0 };
+            let eta = if speed > 0.0 { ((seconds - done_secs).max(0.0) / speed) as u64 } else { 0 };
+            ctx.live(|s| {
+                s.progress = frac;
+                s.speed = speed;
+                s.eta_secs = eta;
+            });
+        }
+        if (ctx.stop)() {
+            let _ = child.kill();
+            break;
+        }
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let err = err_reader.join().unwrap_or_default();
+    if status.success() {
+        Ok(())
+    } else {
+        Err(err.lines().last().unwrap_or("ffmpeg failed").to_string())
+    }
 }
 
 /// Handles one video. `None` means "not now" (it changed while we worked, or we were stopped).
@@ -434,22 +539,29 @@ fn process(ctx: &mut Ctx, f: &Found) -> Option<Entry> {
         f.rel, p.width, p.height, p.codec, if hdr.is_some() { " HDR" } else { "" }, f.size as f64 / 1e6
     ));
 
+    ctx.live(|s| {
+        s.state = "encoding".into();
+        s.hdr = hdr.is_some();
+        s.file_seconds = p.duration;
+    });
     let mut err = String::new();
     let mut ok = false;
     for gpu_decode in [true, false] {
-        let res = hidden(Command::new(&ctx.cfg.ffmpeg)).args(ffmpeg_args(&f.path, &tmp, gpu_decode, hdr.as_deref())).output();
-        match res {
-            Ok(o) if o.status.success() => {
+        match run_ffmpeg(ctx, ffmpeg_args(&f.path, &tmp, gpu_decode, hdr.as_deref()), p.duration) {
+            Ok(()) => {
                 ok = true;
                 break;
             }
-            Ok(o) => err = String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("").to_string(),
-            Err(e) => err = format!("can't run ffmpeg: {e}"),
+            Err(e) => err = e,
         }
         if (ctx.stop)() {
             break;
         }
     }
+    ctx.live(|s| {
+        s.state = "checking".into();
+        s.progress = 1.0;
+    });
     if (ctx.stop)() {
         remove_in_output(&ctx.out, &tmp);
         return None;
@@ -732,7 +844,17 @@ pub fn cli(args: &[String], console: bool) -> i32 {
         Err(e) => return fail(e),
     };
     let log_path = out.join(STATE_DIR).join("shrinker.log");
+    let live = live::Live::default();
+    live.update(|s| {
+        s.state = "starting".into();
+        s.interval_minutes = cfg.interval_minutes;
+        s.totals = totals(&load_manifest(&manifest_path(&out)));
+    });
+    if !dry {
+        live::start_writer(live.clone(), out.clone());
+    }
     let mut log = |msg: &str| {
+        live.line(msg);
         let line = format!("{} {msg}", stamp());
         if console {
             println!("{line}");
@@ -746,7 +868,7 @@ pub fn cli(args: &[String], console: bool) -> i32 {
     let stop = || false;
     loop {
         let res = {
-            let mut ctx = Ctx { cfg: &cfg, src: src.clone(), out: out.clone(), log: &mut log, stop: &stop };
+            let mut ctx = Ctx { cfg: &cfg, src: src.clone(), out: out.clone(), log: &mut log, stop: &stop, live: Some(&live) };
             run_once(&mut ctx, dry)
         };
         match res {
@@ -767,8 +889,21 @@ pub fn cli(args: &[String], console: bool) -> i32 {
             Err(e) => log(&format!("pass failed: {e}")),
         }
         if once || dry {
+            // Let the phone see the final state of a one-off pass.
+            live.update(|s| {
+                s.state = "idle".into();
+                s.next_scan = 0;
+            });
+            if once {
+                std::thread::sleep(Duration::from_secs(3));
+            }
             return 0;
         }
-        std::thread::sleep(Duration::from_secs(cfg.interval_minutes * 60));
+        let wait = Duration::from_secs(cfg.interval_minutes * 60);
+        live.update(|s| {
+            s.state = "idle".into();
+            s.next_scan = now_ms() + wait.as_millis() as u64;
+        });
+        std::thread::sleep(wait);
     }
 }
