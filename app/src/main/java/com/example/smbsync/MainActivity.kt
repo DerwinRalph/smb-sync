@@ -300,8 +300,8 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
             note = withContext(Dispatchers.IO) {
                 try {
                     Smb(t).use { smb -> smb.connect(); putMarker(smb, markerJson(p), System.currentTimeMillis()) }
-                    // Switched on: ask the PC to look at this folder now.
-                    if (p.auto && p.shrinkVideos) {
+                    // Switched on (or resumed): ask the PC to look at this folder now.
+                    if (p.auto && p.shrinkVideos && !p.shrinkPaused) {
                         Smb(SettingsStore.settings.value.pc.asPair()).use { root ->
                             root.connect()
                             requestShrink(root, p.pcFolder, System.currentTimeMillis())
@@ -310,6 +310,25 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
                     null
                 } catch (e: Exception) {
                     "Couldn't reach the PC (${friendlyError(e)}). It will be told at the next backup."
+                }
+            }
+        }
+    }
+
+    /** Stop: the PC cancels the video it is making and stays stopped (marker "paused") until Resume. */
+    fun stopShrinking() {
+        save { it.copy(shrinkPaused = true) }
+        Scheduler.stop(ctx, PHOTOS_ID) // the phone stops waiting for the PC too
+        val p = SettingsStore.settings.value.photos
+        val pc = SettingsStore.settings.value.pc
+        scope.launch {
+            note = withContext(Dispatchers.IO) {
+                try {
+                    Smb(p.target(pc)).use { smb -> smb.connect(); putMarker(smb, markerJson(p), System.currentTimeMillis()) }
+                    Smb(pc.asPair()).use { root -> root.connect(); requestStop(root, System.currentTimeMillis()) }
+                    null
+                } catch (e: Exception) {
+                    "Couldn't reach the PC to stop it (${friendlyError(e)})"
                 }
             }
         }
@@ -407,7 +426,11 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
                             })
                         }
                         // Shown only while the PC is shrinking; found through this backup's .smbsync folder.
-                        if (ps.shrinkVideos) ShrinkerPanel(target, active = visible)
+                        if (ps.shrinkVideos && ps.shrinkPaused) Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Shrinking stopped", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                            TextButton(onClick = { save { it.copy(shrinkPaused = false) }; tellPc() }) { Text("Resume") }
+                        }
+                        if (ps.shrinkVideos && !ps.shrinkPaused) ShrinkerPanel(target, active = visible, onStop = ::stopShrinking)
                         FreeUpSpace(ps, target, askAllow, onAsked = { askAllow = false }) {
                             save { it.copy(shrinkVideos = true, freeSpace = true) }
                             tellPc()

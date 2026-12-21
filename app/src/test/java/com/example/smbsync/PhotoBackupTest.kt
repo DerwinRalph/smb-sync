@@ -243,6 +243,7 @@ class PhotoBackupTest {
         assertTrue(markerEnabled("""{"app":"SMB Sync"}""")) // older marker without the switch counts as on
         assertFalse(markerEnabled("""{"enabled": true, "shrinkVideos": false}""")) // backup on, shrinking off
         assertTrue(markerEnabled("""{"enabled": true, "shrinkVideos": true}"""))
+        assertFalse(markerEnabled("""{"enabled": true, "shrinkVideos": true, "paused": true}""")) // Stop tapped
         assertEquals(listOf(".smbsync/backup.json", "Camera/IMG_1.jpg"), pcFiles())
     }
 

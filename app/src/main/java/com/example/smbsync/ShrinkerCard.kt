@@ -100,7 +100,7 @@ fun parseShrunk(manifest: String): List<ShrunkVideo> {
  * every 2 s while shrinking, otherwise every 3 s so even a short pass is seen.
  */
 @Composable
-fun ShrinkerPanel(backup: SyncPair, active: Boolean) {
+fun ShrinkerPanel(backup: SyncPair, active: Boolean, onStop: () -> Unit) {
     var status by remember { mutableStateOf<ShrinkerStatus?>(null) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(backup.host, backup.share, backup.remotePath, backup.username, backup.password, active) {
@@ -142,10 +142,13 @@ fun ShrinkerPanel(backup: SyncPair, active: Boolean) {
     val cs = MaterialTheme.colorScheme
     val total = s.passTotal.coerceAtLeast(1)
     Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
-        Text(
-            "Shrinking ${(s.passDone + 1).coerceAtMost(total)} of $total",
-            style = MaterialTheme.typography.bodyMedium,
-        )
+        androidx.compose.foundation.layout.Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Text(
+                "Shrinking ${(s.passDone + 1).coerceAtMost(total)} of $total",
+                Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
+            )
+            androidx.compose.material3.TextButton(onClick = onStop) { Text("Stop") }
+        }
         Spacer(Modifier.height(4.dp))
         // Overall: finished videos plus the share of the current one.
         LinearProgressIndicator(

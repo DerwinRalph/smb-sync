@@ -23,6 +23,11 @@ fun requestShrink(shareRoot: Remote, pcFolder: String, now: Long) {
     shareRoot.upload(SHRINK_REQUEST, text.byteInputStream(), now, {}, { false })
 }
 
+/** Stop: cancels the video the PC is making; the marker's "paused" keeps it stopped until Resume. */
+fun requestStop(shareRoot: Remote, now: Long) {
+    shareRoot.upload(".smbsync-stop", "stop\n$now\n".byteInputStream(), now, {}, { false })
+}
+
 /** The PC video shrinker's record of every video it has handled (JSON lines). */
 const val SHRINKER_MANIFEST = "$APP_DIR/shrinker/manifest.jsonl"
 
@@ -35,7 +40,8 @@ private val SHRINK_PART = Regex(""""shrink"\s*:\s*\{[^}]*\}""")
 fun shrinkPart(text: String): String = SHRINK_PART.find(text)?.value?.replace(Regex("\\s"), "") ?: ""
 
 /** Whether the PC should make video copies for this backup, from a marker's text (missing = yes). */
-fun markerEnabled(text: String): Boolean = flag(text, "enabled") && flag(text, "shrinkVideos")
+fun markerEnabled(text: String): Boolean =
+    flag(text, "enabled") && flag(text, "shrinkVideos") && !Regex(""""paused"\s*:\s*true""").containsMatchIn(text)
 
 /** Marker contents for this phone; `enabled` and `shrinkVideos` mirror the two switches. */
 fun markerJson(ps: PhotoSettings): String = """{
@@ -44,6 +50,7 @@ fun markerJson(ps: PhotoSettings): String = """{
   "version": 1,
   "enabled": ${ps.auto},
   "shrinkVideos": ${ps.shrinkVideos},
+  "paused": ${ps.shrinkPaused},
   "shrink": {"minSizeMb": ${ps.minSizeMb}, "above": ${ps.aboveP}, "target": ${ps.targetP}, "hdr": "${ps.hdrMode}", "slowMotion": ${ps.shrinkSlowMo}, "quality": "${ps.quality}", "minSavingPercent": ${ps.minSavingPercent}},
   "phone": "${(android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL).replace("\"", "")}",
   "phoneFolder": "${ps.phoneFolder.replace("\\", "/").replace("\"", "")}",

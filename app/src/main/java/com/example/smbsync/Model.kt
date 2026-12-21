@@ -278,6 +278,8 @@ data class PhotoSettings(
     val swapAfterDays: Int = 30,
     /** How long replaced originals stay in the app's trash (0 = deleted right away). */
     val trashHours: Int = 2,
+    /** Stop was tapped: the PC stops shrinking (and stays stopped) until Resume. */
+    val shrinkPaused: Boolean = false,
 ) {
     /** The PC side of a photo backup, shaped like a folder pair so [Smb] can use it. */
     fun target(pc: SavedPc) = pc.asPair().copy(remotePath = pcFolder)
@@ -340,7 +342,7 @@ object SettingsStore {
                             hdrMode = j.optString("hdrMode", "keep"), shrinkSlowMo = j.optBoolean("shrinkSlowMo", false),
                             quality = j.optString("quality", "balanced"), minSavingPercent = j.optInt("minSavingPercent", 20),
                             freeSpace = j.optBoolean("freeSpace", false), swapAfterDays = j.optInt("swapAfterDays", 30),
-                            trashHours = j.optInt("trashHours", 2),
+                            trashHours = j.optInt("trashHours", 2), shrinkPaused = j.optBoolean("shrinkPaused", false),
                         )
                     } ?: PhotoSettings(),
                 )
@@ -369,6 +371,7 @@ object SettingsStore {
                 put("minSizeMb", p.minSizeMb); put("aboveP", p.aboveP); put("targetP", p.targetP); put("hdrMode", p.hdrMode)
                 put("shrinkSlowMo", p.shrinkSlowMo); put("quality", p.quality); put("minSavingPercent", p.minSavingPercent)
                 put("freeSpace", p.freeSpace); put("swapAfterDays", p.swapAfterDays); put("trashHours", p.trashHours)
+                put("shrinkPaused", p.shrinkPaused)
             })
         }
         val target = file ?: return

@@ -979,7 +979,8 @@ mod tests {
         fs::create_dir_all(share.join("Phone A").join(APP_DIR)).unwrap();
         fs::create_dir_all(share.join("Not a backup")).unwrap();
         fs::write(share.join("Phone A").join(APP_DIR).join(MARKER), "{}").unwrap();
-        let (_w, rx) = watch_for_requests(&[share.clone()]).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (_w, rx) = watch_for_requests(&[share.clone()], stop.clone()).unwrap();
 
         // A change inside the share's subfolders doesn't wake us; the note at the top does.
         fs::write(share.join("Phone A").join("IMG_1.jpg"), "x").unwrap();
@@ -987,6 +988,14 @@ mod tests {
         let note = rx.recv_timeout(Duration::from_secs(5)).expect("Windows reported the note");
         assert_eq!(note.file_name().unwrap(), REQUEST);
         assert_eq!(requested_folder(&note).unwrap(), share.join("Phone A"));
+
+        // Stop note: sets the flag at once.
+        fs::write(share.join(STOP_NOTE), "stop\n").unwrap();
+        let t0 = std::time::Instant::now();
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(stop.load(std::sync::atomic::Ordering::SeqCst), "stop note noticed");
 
         // Notes that point outside the share, or at a folder without the phone's marker, are ignored.
         fs::write(share.join(REQUEST), "../elsewhere\n").unwrap();
@@ -1011,6 +1020,8 @@ mod tests {
         fs::write(&m, r#"{"app":"SMB Sync"}"#).unwrap(); // older marker without the switch
         assert!(marker_enabled(&t));
         fs::write(&m, r#"{"enabled":true,"shrinkVideos":false}"#).unwrap(); // backup on, shrinking off
+        assert!(!marker_enabled(&t));
+        fs::write(&m, r#"{"enabled":true,"shrinkVideos":true,"paused":true}"#).unwrap(); // Stop on the phone
         assert!(!marker_enabled(&t));
         fs::remove_dir_all(&t).unwrap();
     }
@@ -1257,7 +1268,11 @@ pub fn marker_enabled(src: &Path) -> bool {
     fs::read_to_string(src.join(APP_DIR).join(MARKER))
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .map(|v| v["enabled"].as_bool().unwrap_or(true) && v["shrinkVideos"].as_bool().unwrap_or(true))
+        .map(|v| {
+            v["enabled"].as_bool().unwrap_or(true)
+                && v["shrinkVideos"].as_bool().unwrap_or(true)
+                && !v["paused"].as_bool().unwrap_or(false) // Stop on the phone
+        })
         .unwrap_or(true)
 }
 
@@ -1564,7 +1579,9 @@ pub fn cli(args: &[String], console: bool) -> i32 {
         live::start_writer(live.clone());
     }
     let plain = |p: &Path| p.display().to_string().trim_start_matches(r"\\?\").to_string();
-    let stop = || false;
+    // Set by a phone's "stop" note (see watch_for_requests); cleared by its next "shrink now" note.
+    let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = || stop_flag.load(std::sync::atomic::Ordering::SeqCst);
     let mut known: Vec<Layout> = Vec::new();
 
     // Works through the given backup folders, one after another.
@@ -1656,7 +1673,7 @@ pub fn cli(args: &[String], console: bool) -> i32 {
     let mut watcher = None;
     let mut rx = None;
     if !once && !dry {
-        match watch_for_requests(&shared_folders()) {
+        match watch_for_requests(&shared_folders(), stop_flag.clone()) {
             Ok((w, r)) => {
                 watcher = Some(w);
                 rx = Some(r);
@@ -1686,6 +1703,7 @@ pub fn cli(args: &[String], console: bool) -> i32 {
     loop {
         // Blocks until a note arrives; then waits a moment for the phone to finish writing.
         let Ok(first) = rx.recv() else { return 0 };
+        stop_flag.store(false, std::sync::atomic::Ordering::SeqCst); // a new request ends a stop
         let mut notes = vec![first];
         while let Ok(p) = rx.recv_timeout(Duration::from_secs(2)) {
             notes.push(p);
@@ -1708,8 +1726,10 @@ pub fn cli(args: &[String], console: bool) -> i32 {
 
 /// Asks Windows to report notes left at the top of these folders (not their subfolders, so ordinary
 /// changes elsewhere never wake us). Keep the returned watcher alive for as long as notes should arrive.
+/// A "stop" note (`.smbsync-stop`) sets `stop` at once, which cancels the video being made.
 pub fn watch_for_requests(
     shares: &[PathBuf],
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(notify::RecommendedWatcher, std::sync::mpsc::Receiver<PathBuf>), String> {
     use notify::Watcher;
     let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
@@ -1718,6 +1738,8 @@ pub fn watch_for_requests(
             for p in ev.paths {
                 if p.file_name().map_or(false, |n| n == REQUEST) {
                     let _ = tx.send(p);
+                } else if p.file_name().map_or(false, |n| n == STOP_NOTE) {
+                    stop.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
             }
         }
@@ -1746,6 +1768,8 @@ pub fn read_swapped(src: &Path) -> std::collections::HashSet<String> {
 /// The note a phone leaves at the top of a shared folder after a backup: its first line is the backup
 /// folder inside that share ('/' separated, empty = the share itself).
 pub const REQUEST: &str = ".smbsync-request";
+/// The note a phone leaves when Stop is tapped: the video being made is cancelled and the shrinker waits.
+pub const STOP_NOTE: &str = ".smbsync-stop";
 
 /// The backup folder a note asks for, if it really is one (has the phone's marker) and stays inside the share.
 pub fn requested_folder(note: &Path) -> Option<PathBuf> {

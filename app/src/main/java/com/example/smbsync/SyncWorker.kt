@@ -272,7 +272,7 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                 val cur = SettingsStore.settings.value.photos
                 if (cur.freeSpace && cur.shrinkVideos) {
                     // Videos just arrived: ask the PC to shrink them and wait, so one run does both.
-                    if (backup.sent > 0) {
+                    if (backup.sent > 0 && !cur.shrinkPaused) {
                         askPcToShrink(settings, ps, logger)
                         waitForShrinker(smb, logger)
                     }
@@ -296,7 +296,8 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             msg = r.summary() + (swap?.takeIf { it.swapped > 0 }?.let { " · " + it.summary() } ?: "")
             // New files on the PC, or copies the phone has now (the PC deletes those): tell it straight away.
             val alreadyAsked = r.sent > 0 && SettingsStore.settings.value.photos.freeSpace
-            if (((r.sent > 0 && !alreadyAsked) || (swap?.swapped ?: 0) > 0) && SettingsStore.settings.value.photos.shrinkVideos) {
+            val p = SettingsStore.settings.value.photos
+            if (((r.sent > 0 && !alreadyAsked) || (swap?.swapped ?: 0) > 0) && p.shrinkVideos && !p.shrinkPaused) {
                 askPcToShrink(settings, ps, logger)
             }
         } catch (e: SyncAbort) {

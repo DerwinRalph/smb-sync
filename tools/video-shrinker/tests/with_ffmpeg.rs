@@ -176,3 +176,53 @@ fn full_pass_on_generated_videos() {
 
     fs::remove_dir_all(&t).unwrap();
 }
+
+#[test]
+fn stop_cancels_the_video_being_made_and_leaves_nothing_half_done() {
+    if !have_nvenc() {
+        eprintln!("skipped: ffmpeg with hevc_nvenc not found");
+        return;
+    }
+    let t: PathBuf = std::env::temp_dir().join(format!("shrinker-stop-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&t);
+    let src = t.join("Backup");
+    // Long enough that stopping lands in the middle of encoding.
+    let long = src.join("Camera").join("long.mp4");
+    fs::create_dir_all(long.parent().unwrap()).unwrap();
+    let ok = Command::new("ffmpeg")
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=3840x2160:rate=30:duration=40,noise=alls=25:allf=t"])
+        .args(["-c:v", "hevc_nvenc", "-b:v", "60M"])
+        .arg(&long)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let f = fs::OpenOptions::new().write(true).open(&long).unwrap();
+    f.set_modified(UNIX_EPOCH + Duration::from_secs(1_787_133_600)).unwrap();
+    drop(f);
+    let before = snapshot(&src);
+
+    let cfg = parse_config("min_age_minutes = 0\n").unwrap();
+    let lay = layout(&src, None).unwrap();
+    let started = std::time::Instant::now();
+    // "Stop" arrives 3 s in, while ffmpeg is working.
+    let stop = || started.elapsed() > Duration::from_secs(3);
+    let mut log = |m: &str| println!("{m}");
+    let sum = run_once(
+        &mut Ctx {
+            cfg: &cfg, src: lay.src.clone(), out: lay.copies.clone(), state: lay.state.clone(), status: lay.status.clone(),
+            settings: ShrinkSettings::default(), log: &mut log, stop: &stop, live: None,
+        },
+        false,
+    )
+    .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10), "stopped promptly ({:?})", started.elapsed());
+    assert_eq!((sum.shrunk, sum.kept, sum.failed), (0, 0, 0));
+    // No copy, no half-made file, nothing recorded: the next pass simply does it again.
+    let leftovers: Vec<_> = fs::read_dir(lay.copies.join("Camera")).map(|d| d.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    assert!(!load_manifest(&manifest_path(&lay.state)).contains_key("Camera/long.mp4"));
+    // The original is untouched.
+    let after: Vec<_> = snapshot(&src).into_iter().filter(|x| !x.0.starts_with(".smbsync")).collect();
+    assert_eq!(after, before);
+    fs::remove_dir_all(&t).unwrap();
+}
