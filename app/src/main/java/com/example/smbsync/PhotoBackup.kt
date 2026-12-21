@@ -1,0 +1,203 @@
+package com.example.smbsync
+
+import java.io.File
+import java.io.FileInputStream
+
+/** Work id, log file and progress key used for photo backup (folder pairs use UUIDs). */
+const val PHOTOS_ID = "photos"
+
+/** One file the backup will copy. [target] differs from [rel] when the PC already has another file by that name. */
+class BackupItem(val rel: String, val target: String, val size: Long, val mtime: Long) {
+    val renamed: Boolean get() = target != rel
+}
+
+class BackupResult(val sent: Int, val bytes: Long, val alreadyThere: Int, val errors: List<String>) {
+    fun summary(): String {
+        val parts = ArrayList<String>()
+        if (sent > 0) parts += "$sent sent to PC"
+        if (errors.isNotEmpty()) parts += if (errors.size == 1) "1 error" else "${errors.size} errors"
+        if (parts.isEmpty()) return "Everything is backed up"
+        return parts.joinToString(", ") + if (bytes > 0) " (${fmtBytes(bytes)})" else ""
+    }
+}
+
+/**
+ * Copies photos and videos from a phone folder to a PC folder. Backup only: it never deletes or
+ * overwrites anything on either side. A file is skipped once the PC has it, and remembered in
+ * [stateFile] so later runs don't re-check it.
+ */
+class PhotoBackup(
+    private val root: File,
+    private val pc: Remote,
+    private val stateFile: File,
+    private val log: (LogType, String, Long) -> Unit = { _, _, _ -> },
+    private val progress: (Progress) -> Unit = {},
+    private val stopped: () -> Boolean = { false },
+    private val now: () -> Long = System::currentTimeMillis,
+    /** Files changed more recently than this may still be being written by the camera. */
+    private val minAgeMs: Long = 15_000,
+) {
+    private class Done(val size: Long, val mtime: Long)
+
+    private val done = HashMap<String, Done>()
+    private var alreadyThere = 0
+
+    private fun loadState() {
+        done.clear()
+        if (!stateFile.exists()) return
+        stateFile.forEachLine { line ->
+            val p = line.split('\t')
+            if (p.size >= 3) {
+                val size = p[1].toLongOrNull()
+                val mtime = p[2].toLongOrNull()
+                if (size != null && mtime != null) done[p[0]] = Done(size, mtime)
+            }
+        }
+    }
+
+    private fun remember(rel: String, size: Long, mtime: Long, target: String) {
+        done[rel] = Done(size, mtime)
+        stateFile.appendText("$rel\t$size\t$mtime\t$target\n")
+    }
+
+    /** Phone files under [root], skipping hidden ones (".thumbnails", ".trashed-…", Samsung ".temp-…"). */
+    private fun phoneFiles(): List<Triple<String, Long, Long>> {
+        val out = ArrayList<Triple<String, Long, Long>>()
+        fun walk(dir: File, rel: String) {
+            if (stopped()) throw SyncAbort("Stopped")
+            val kids = dir.listFiles() ?: if (rel.isEmpty()) throw SyncAbort("Can't read the phone folder") else return
+            for (f in kids.sortedBy { it.name }) {
+                if (f.name.startsWith(".")) continue
+                val r = if (rel.isEmpty()) f.name else "$rel/${f.name}"
+                if (f.isDirectory) walk(f, r)
+                else if (f.isFile) out += Triple(r, f.length(), f.lastModified())
+            }
+        }
+        if (!root.isDirectory) throw SyncAbort("Phone folder not found: ${root.path}")
+        walk(root, "")
+        return out
+    }
+
+    /** Works out what needs copying. Reads the PC but changes nothing. */
+    fun plan(): List<BackupItem> {
+        loadState()
+        alreadyThere = 0
+        progress(Progress("Looking for new photos…"))
+        val cutoff = now() - minAgeMs
+        val todo = phoneFiles().filter { (rel, size, mtime) ->
+            val d = done[rel]
+            !(d != null && d.size == size && d.mtime == mtime) && mtime <= cutoff
+        }
+        if (todo.isEmpty()) return emptyList()
+
+        progress(Progress("Checking the PC…"))
+        if (!pc.isConnected) pc.connect()
+        val items = ArrayList<BackupItem>()
+        for ((dir, files) in todo.groupBy { it.first.substringBeforeLast('/', "") }) {
+            if (stopped()) throw SyncAbort("Stopped")
+            val onPc = try {
+                pc.list(dir).associateBy { it.name.lowercase() }
+            } catch (_: Exception) {
+                emptyMap() // folder doesn't exist on the PC yet
+            }
+            val taken = onPc.keys.toHashSet()
+            for ((rel, size, mtime) in files) {
+                val name = rel.substringAfterLast('/')
+                val there = onPc[name.lowercase()]
+                when {
+                    there == null -> {
+                        items += BackupItem(rel, rel, size, mtime)
+                        taken += name.lowercase()
+                    }
+                    !there.dir && there.size == size -> {
+                        // Already on the PC (copied before this app, or by an earlier version of it).
+                        remember(rel, size, mtime, rel)
+                        alreadyThere++
+                    }
+                    else -> {
+                        val alt = freeName(name, taken)
+                        taken += alt.lowercase()
+                        items += BackupItem(rel, if (dir.isEmpty()) alt else "$dir/$alt", size, mtime)
+                    }
+                }
+            }
+        }
+        return items
+    }
+
+    /** "IMG_1.jpg" → "IMG_1 (2).jpg", "IMG_1 (3).jpg", … whichever is free. */
+    private fun freeName(name: String, taken: Set<String>): String {
+        val dot = name.lastIndexOf('.')
+        val base = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        var n = 2
+        while (true) {
+            val c = "$base ($n)$ext"
+            if (c.lowercase() !in taken) return c
+            n++
+        }
+    }
+
+    private fun existsOnPc(rel: String): Boolean = try {
+        pc.stat(rel)
+        true
+    } catch (_: Exception) {
+        false
+    }
+
+    fun run(): BackupResult {
+        val items = plan()
+        val errors = ArrayList<String>()
+        if (alreadyThere > 0) log(LogType.INFO, "$alreadyThere already on the PC", 0)
+        if (items.isEmpty()) return BackupResult(0, 0, alreadyThere, errors)
+
+        val total = items.sumOf { it.size }
+        log(LogType.INFO, "${items.size} new files, ${fmtBytes(total)} to copy", 0)
+        var moved = 0L
+        var sent = 0
+        var sentBytes = 0L
+        var sampleTime = System.currentTimeMillis()
+        var sampleMoved = 0L
+        var speed = 0L
+        val madeDirs = HashSet<String>()
+        items.forEachIndexed { i, item ->
+            if (stopped()) throw SyncAbort(if (sent > 0) "Stopped – $sent sent to PC" else "Stopped")
+            val phase = "Backing up  ${item.rel}"
+            fun report(fileDone: Long) {
+                val t = System.currentTimeMillis()
+                if (t - sampleTime >= 1000) {
+                    speed = (moved + fileDone - sampleMoved) * 1000 / (t - sampleTime)
+                    sampleTime = t
+                    sampleMoved = moved + fileDone
+                }
+                progress(Progress(phase, index = i + 1, count = items.size, fileDone = fileDone, fileSize = item.size,
+                    totalDone = moved + fileDone, totalBytes = total, speed = speed))
+            }
+            report(0)
+            try {
+                val dir = item.target.substringBeforeLast('/', "")
+                if (madeDirs.add(dir)) pc.mkdirs(dir)
+                // Last check right before writing, so nothing on the PC is ever replaced.
+                if (existsOnPc(item.target)) throw IllegalStateException("a file named ${item.target} appeared on the PC; skipped")
+                FileInputStream(File(root, item.rel)).use { input ->
+                    pc.upload(item.target, input, item.mtime, { report(it) }, stopped)
+                }
+                val got = pc.stat(item.target).size
+                if (got != item.size) throw IllegalStateException("PC copy is $got bytes, phone file is ${item.size}")
+                remember(item.rel, item.size, item.mtime, item.target)
+                sent++
+                sentBytes += item.size
+                if (item.renamed) log(LogType.CONFLICT, "${item.rel} → ${item.target} (PC has a different file with that name)", item.size)
+                else log(LogType.UP, item.rel, item.size)
+            } catch (e: Exception) {
+                if (stopped()) throw SyncAbort(if (sent > 0) "Stopped – $sent sent to PC" else "Stopped")
+                val msg = "${item.rel}: ${friendlyError(e)}"
+                errors += msg
+                log(LogType.ERROR, msg, 0)
+                if (!pc.isConnected) throw SyncAbort("PC not reachable")
+            }
+            moved += item.size
+        }
+        return BackupResult(sent, sentBytes, alreadyThere, errors)
+    }
+}

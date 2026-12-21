@@ -238,7 +238,29 @@ fun speedLimitLabel(kb: Int): String = when {
     else -> "${kb / 1024} MB/s"
 }
 
-data class AppSettings(val pc: SavedPc = SavedPc(), val speedLimitKb: Int = 0) {
+/** Photo backup setup. Off until the user turns it on; copies only, never deletes. */
+data class PhotoSettings(
+    /** Absolute path on the phone. */
+    val phoneFolder: String = "/storage/emulated/0/DCIM",
+    /** Folder inside the saved PC's share, '/' separated. */
+    val pcFolder: String = "",
+    val auto: Boolean = false,
+    val intervalMin: Long = 60,
+    val wifiOnly: Boolean = true,
+    val chargingOnly: Boolean = false,
+    val lastRun: Long = 0,
+    val lastResult: String = "",
+    val lastOk: Boolean = true,
+    /** False until the user has saved a setup once, so nothing runs on the defaults by accident. */
+    val configured: Boolean = false,
+) {
+    /** The PC side of a photo backup, shaped like a folder pair so [Smb] can use it. */
+    fun target(pc: SavedPc) = pc.asPair().copy(remotePath = pcFolder)
+}
+
+val PHOTO_INTERVALS = listOf(15L, 30L, 60L, 360L, 1440L)
+
+data class AppSettings(val pc: SavedPc = SavedPc(), val speedLimitKb: Int = 0, val photos: PhotoSettings = PhotoSettings()) {
     val speedLimitBytes: Long get() = speedLimitKb.toLong() * 1024
 }
 
@@ -262,6 +284,16 @@ object SettingsStore {
                         Crypto.dec(pc.optString("password")),
                     ),
                     speedLimitKb = o.optInt("speedLimitKb", 0).coerceAtLeast(0),
+                    photos = o.optJSONObject("photos")?.let { j ->
+                        val d = PhotoSettings()
+                        PhotoSettings(
+                            phoneFolder = j.optString("phoneFolder", d.phoneFolder), pcFolder = j.optString("pcFolder"),
+                            auto = j.optBoolean("auto", false), intervalMin = j.optLong("intervalMin", 60),
+                            wifiOnly = j.optBoolean("wifiOnly", true), chargingOnly = j.optBoolean("chargingOnly", false),
+                            lastRun = j.optLong("lastRun"), lastResult = j.optString("lastResult"), lastOk = j.optBoolean("lastOk", true),
+                            configured = j.optBoolean("configured", false),
+                        )
+                    } ?: PhotoSettings(),
                 )
             } catch (_: Exception) {
             }
@@ -278,6 +310,12 @@ object SettingsStore {
                 put("password", Crypto.enc(s.pc.password))
             })
             put("speedLimitKb", s.speedLimitKb)
+            put("photos", JSONObject().apply {
+                val p = s.photos
+                put("phoneFolder", p.phoneFolder); put("pcFolder", p.pcFolder); put("auto", p.auto)
+                put("intervalMin", p.intervalMin); put("wifiOnly", p.wifiOnly); put("chargingOnly", p.chargingOnly)
+                put("lastRun", p.lastRun); put("lastResult", p.lastResult); put("lastOk", p.lastOk); put("configured", p.configured)
+            })
         }
         val target = file ?: return
         val tmp = File(target.parentFile, "settings.json.tmp")

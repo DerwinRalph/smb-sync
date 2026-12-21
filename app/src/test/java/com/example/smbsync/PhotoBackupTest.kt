@@ -1,0 +1,234 @@
+package com.example.smbsync
+
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.file.Files
+
+/** A PC folder on disk. Any attempt to delete, or to write over an existing file, fails the test. */
+private class BackupPc(private val dir: File) : Remote {
+    override var isConnected = false
+    val uploads = ArrayList<String>()
+    /** Called in the middle of an upload, to simulate things happening during a copy. */
+    var duringUpload: (String) -> Unit = {}
+
+    private fun f(rel: String) = if (rel.isEmpty()) dir else File(dir, rel)
+    override fun connect() { isConnected = true }
+    override fun baseExists() = dir.isDirectory
+    override fun list(relDir: String): List<Meta> {
+        val d = f(relDir)
+        if (!d.isDirectory) throw java.io.FileNotFoundException(relDir)
+        return d.listFiles()!!.map {
+            Meta(if (relDir.isEmpty()) it.name else "$relDir/${it.name}", it.isDirectory, if (it.isDirectory) 0 else it.length(), it.lastModified())
+        }
+    }
+    override fun stat(rel: String): Meta {
+        if (!f(rel).exists()) throw java.io.FileNotFoundException(rel)
+        return Meta(rel, false, f(rel).length(), f(rel).lastModified())
+    }
+    override fun mkdirs(relDir: String) { f(relDir).mkdirs() }
+    override fun download(rel: String, out: OutputStream, onBytes: (Long) -> Unit, stopped: () -> Boolean) =
+        throw AssertionError("backup must never download")
+    override fun upload(rel: String, input: InputStream, mtime: Long, onBytes: (Long) -> Unit, stopped: () -> Boolean) {
+        if (f(rel).exists()) throw AssertionError("backup tried to overwrite $rel on the PC")
+        duringUpload(rel)
+        val b = input.readBytes()
+        f(rel).writeBytes(b)
+        f(rel).setLastModified(mtime)
+        onBytes(b.size.toLong())
+        uploads += rel
+    }
+    override fun deleteFile(rel: String) = throw AssertionError("backup must never delete ($rel)")
+    override fun deleteEmptyDir(rel: String) = throw AssertionError("backup must never delete ($rel)")
+    override fun close() { isConnected = false }
+}
+
+class PhotoBackupTest {
+    private lateinit var tmp: File
+    private lateinit var phone: File
+    private lateinit var pcDir: File
+    private lateinit var pc: BackupPc
+    private lateinit var state: File
+    private val old = 1_700_000_000_000L
+    private var clock = old + 3_600_000
+
+    @Before
+    fun setUp() {
+        tmp = Files.createTempDirectory("photobackup").toFile()
+        phone = File(tmp, "phone").apply { mkdirs() }
+        pcDir = File(tmp, "pc").apply { mkdirs() }
+        pc = BackupPc(pcDir)
+        state = File(tmp, "state.tsv")
+    }
+
+    @After
+    fun tearDown() { tmp.deleteRecursively() }
+
+    private fun write(root: File, rel: String, text: String, mtime: Long = old) {
+        val f = File(root, rel)
+        f.parentFile!!.mkdirs()
+        f.writeText(text)
+        f.setLastModified(mtime)
+    }
+
+    private fun backup(stop: () -> Boolean = { false }, log: MutableList<Pair<LogType, String>>? = null) =
+        PhotoBackup(phone, pc, state, { t, s, _ -> log?.add(t to s) }, {}, stop, { clock }).run()
+
+    private fun pcFiles() = pcDir.walkTopDown().filter { it.isFile }.map { it.relativeTo(pcDir).invariantSeparatorsPath }.sorted().toList()
+
+    @Test
+    fun copiesNewFiles_keepsDates_skipsHiddenAndTemp() {
+        write(phone, "Camera/IMG_1.jpg", "photo1")
+        write(phone, "Camera/VID_1.mp4", "video1")
+        write(phone, "Screenshots/S1.png", "shot")
+        write(phone, "Camera/.temp-VID_2.mp4", "partial")
+        write(phone, ".thumbnails/x.jpg", "thumb")
+        write(phone, "Camera/.trashed-123-IMG_0.jpg", "trash")
+        val r = backup()
+        assertEquals(listOf("Camera/IMG_1.jpg", "Camera/VID_1.mp4", "Screenshots/S1.png"), pcFiles())
+        assertEquals(3, r.sent)
+        assertEquals(old, File(pcDir, "Camera/IMG_1.jpg").lastModified())
+        assertEquals("photo1", File(pcDir, "Camera/IMG_1.jpg").readText())
+    }
+
+    @Test
+    fun secondRun_copiesNothing() {
+        write(phone, "Camera/IMG_1.jpg", "photo1")
+        backup()
+        pc.uploads.clear()
+        val r = backup()
+        assertEquals(0, r.sent)
+        assertTrue(pc.uploads.isEmpty())
+        assertEquals("Everything is backed up", r.summary())
+    }
+
+    @Test
+    fun onlyNewPhotosAreCopiedLater() {
+        write(phone, "Camera/IMG_1.jpg", "photo1")
+        backup()
+        pc.uploads.clear()
+        write(phone, "Camera/IMG_2.jpg", "photo2")
+        backup()
+        assertEquals(listOf("Camera/IMG_2.jpg"), pc.uploads)
+    }
+
+    @Test
+    fun fileAlreadyOnPc_isNotCopiedAgain() {
+        write(phone, "Camera/IMG_1.jpg", "same")
+        write(pcDir, "Camera/IMG_1.jpg", "same")
+        val r = backup()
+        assertEquals(0, r.sent)
+        assertEquals(1, r.alreadyThere)
+        assertTrue(pc.uploads.isEmpty())
+    }
+
+    @Test
+    fun differentFileWithSameName_keepsPcOriginal_andSavesPhoneCopyAlongside() {
+        write(phone, "Camera/IMG_1.jpg", "phone version")
+        write(pcDir, "Camera/IMG_1.jpg", "PC ORIGINAL, longer")
+        write(pcDir, "Camera/IMG_1 (2).jpg", "older second copy")
+        backup()
+        assertEquals("PC ORIGINAL, longer", File(pcDir, "Camera/IMG_1.jpg").readText())
+        assertEquals("older second copy", File(pcDir, "Camera/IMG_1 (2).jpg").readText())
+        assertEquals("phone version", File(pcDir, "Camera/IMG_1 (3).jpg").readText())
+    }
+
+    @Test
+    fun editedPhoto_isCopiedAsNewFile_originalBackupKept() {
+        write(phone, "Camera/IMG_1.jpg", "original")
+        backup()
+        write(phone, "Camera/IMG_1.jpg", "edited, now longer", old + 1000)
+        backup()
+        assertEquals("original", File(pcDir, "Camera/IMG_1.jpg").readText())
+        assertEquals("edited, now longer", File(pcDir, "Camera/IMG_1 (2).jpg").readText())
+    }
+
+    @Test
+    fun deletingOnPhone_neverTouchesPc() {
+        write(phone, "Camera/IMG_1.jpg", "a")
+        write(phone, "Camera/IMG_2.jpg", "b")
+        backup()
+        File(phone, "Camera").deleteRecursively()
+        val r = backup() // BackupPc throws on any delete
+        assertEquals(0, r.sent)
+        assertEquals(listOf("Camera/IMG_1.jpg", "Camera/IMG_2.jpg"), pcFiles())
+    }
+
+    @Test
+    fun deletingOnPc_doesNotCopyAgain_orTouchPhone() {
+        write(phone, "Camera/IMG_1.jpg", "a")
+        backup()
+        File(pcDir, "Camera/IMG_1.jpg").delete()
+        backup()
+        assertTrue(pcFiles().isEmpty()) // remembered as backed up; the user removed it on purpose
+        assertTrue(File(phone, "Camera/IMG_1.jpg").exists())
+    }
+
+    @Test
+    fun fileStillBeingWritten_waitsForNextRun() {
+        write(phone, "Camera/IMG_new.jpg", "fresh", clock - 2_000)
+        assertEquals(0, backup().sent)
+        clock += 60_000
+        assertEquals(1, backup().sent)
+    }
+
+    @Test
+    fun preview_changesNothing() {
+        write(phone, "Camera/IMG_1.jpg", "photo1")
+        write(phone, "Camera/IMG_2.jpg", "photo2")
+        val items = PhotoBackup(phone, pc, state, now = { clock }).plan()
+        assertEquals(listOf("Camera/IMG_1.jpg", "Camera/IMG_2.jpg"), items.map { it.rel })
+        assertTrue(pcFiles().isEmpty())
+        assertFalse(state.exists() && state.readText().isNotBlank())
+    }
+
+    @Test
+    fun fileAppearingOnPcDuringRun_isNotOverwritten() {
+        write(phone, "Camera/IMG_1.jpg", "a")
+        write(phone, "Camera/IMG_2.jpg", "phone b")
+        pc.duringUpload = { rel -> if (rel == "Camera/IMG_1.jpg") write(pcDir, "Camera/IMG_2.jpg", "someone else's file") }
+        val log = ArrayList<Pair<LogType, String>>()
+        val r = backup(log = log)
+        assertEquals("someone else's file", File(pcDir, "Camera/IMG_2.jpg").readText())
+        assertEquals(1, r.errors.size)
+        assertTrue(log.any { it.first == LogType.ERROR })
+        // Next run sees the clash and keeps both.
+        pc.duringUpload = {}
+        backup()
+        assertEquals("phone b", File(pcDir, "Camera/IMG_2 (2).jpg").readText())
+    }
+
+    @Test
+    fun stop_haltsBeforeNextFile() {
+        for (i in 1..5) write(phone, "Camera/IMG_$i.jpg", "p$i")
+        var stop = false
+        pc.duringUpload = { stop = true }
+        try {
+            backup(stop = { stop })
+        } catch (e: SyncAbort) {
+            assertTrue(e.message!!.startsWith("Stopped"))
+        }
+        assertTrue(pc.uploads.size < 5)
+        stop = false
+        pc.duringUpload = {}
+        backup()
+        assertEquals(5, pcFiles().size)
+    }
+
+    @Test
+    fun missingPhoneFolder_stopsWithClearMessage() {
+        phone.deleteRecursively()
+        try {
+            backup()
+            throw AssertionError("expected SyncAbort")
+        } catch (e: SyncAbort) {
+            assertTrue(e.message!!.startsWith("Phone folder not found"))
+        }
+    }
+}

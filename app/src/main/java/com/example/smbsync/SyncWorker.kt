@@ -96,6 +96,25 @@ object Scheduler {
         WorkManager.getInstance(ctx).enqueueUniqueWork(manualName(id), ExistingWorkPolicy.REPLACE, req)
     }
 
+    /** (Re)registers or removes the automatic photo backup. */
+    fun applyPhotos(ctx: Context, ps: PhotoSettings) {
+        val wm = WorkManager.getInstance(ctx)
+        if (!ps.auto) {
+            wm.cancelUniqueWork(periodicName(PHOTOS_ID))
+            return
+        }
+        val req = PeriodicWorkRequestBuilder<SyncWorker>(maxOf(15, ps.intervalMin), TimeUnit.MINUTES)
+            .setConstraints(
+                Constraints.Builder()
+                    .setRequiredNetworkType(if (ps.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
+                    .setRequiresCharging(ps.chargingOnly)
+                    .build()
+            )
+            .setInputData(workDataOf("pairId" to PHOTOS_ID))
+            .build()
+        wm.enqueueUniquePeriodicWork(periodicName(PHOTOS_ID), ExistingPeriodicWorkPolicy.UPDATE, req)
+    }
+
     fun stop(ctx: Context, id: String) {
         WorkManager.getInstance(ctx).cancelUniqueWork(manualName(id))
     }
@@ -144,8 +163,10 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
         PairStore.init(ctx)
         SettingsStore.init(ctx)
         val id = pairId
-        val pair = PairStore.get(id) ?: return Result.success()
+        val photos = id == PHOTOS_ID
         val manual = inputData.getBoolean("manual", false)
+        val pair = if (photos) null else PairStore.get(id) ?: return Result.success()
+        if (photos && !manual && !SettingsStore.settings.value.photos.auto) return Result.success()
         if (!active.add(id)) return Result.success() // this pair is already syncing
         try {
             channels()
@@ -153,7 +174,7 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             try {
                 setForeground(
                     ForegroundInfo(
-                        notifId, progressNotification("Syncing ${pair.name}", "Starting…"),
+                        notifId, progressNotification(if (pair == null) "Backing up photos" else "Syncing ${pair.name}", "Starting…"),
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
                     )
                 )
@@ -161,7 +182,7 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             } catch (_: Exception) {
                 // Not allowed from the background on newer Android; the sync still runs.
             }
-            withContext(Dispatchers.IO) { runSync(pair, manual, foreground) }
+            withContext(Dispatchers.IO) { if (pair == null) runPhotos(manual, foreground) else runSync(pair, manual, foreground) }
         } finally {
             active.remove(id)
             SyncStatus.clear(id)
@@ -203,6 +224,67 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             flushScan()
             prefs.edit().putBoolean(key, true).apply()
         } catch (_: Exception) {
+        }
+    }
+
+    /** Photo backup: copies new camera files to the saved PC. Never deletes anything. */
+    private fun runPhotos(manual: Boolean, foreground: Boolean) {
+        val settings = SettingsStore.settings.value
+        val ps = settings.photos
+        val logger = SyncLog(PairStore.logFile(PHOTOS_ID))
+        logger.add(LogType.START, "Photo backup · ${if (manual) "manual" else "scheduled"}")
+        var lastNotify = 0L
+        var ok: Boolean
+        var msg: String
+        try {
+            if (!settings.pc.isSet || cleanShare(settings.pc.share).isEmpty()) throw SyncAbort("No PC saved – set it up in Settings")
+            if (!ps.configured) throw SyncAbort("Photo backup is not set up yet")
+            if (!android.os.Environment.isExternalStorageManager())
+                throw SyncAbort("\"All files access\" permission is not granted")
+            val r = Smb(ps.target(settings.pc)) { SettingsStore.settings.value.speedLimitBytes }.use { smb ->
+                PhotoBackup(java.io.File(ps.phoneFolder), smb, PairStore.stateFile(PHOTOS_ID), logger::add, { p ->
+                    SyncStatus.set(PHOTOS_ID, p)
+                    val now = System.currentTimeMillis()
+                    if (foreground && now - lastNotify > 1000) {
+                        lastNotify = now
+                        try {
+                            val pct = if (p.count > 0) (p.fraction * 100).toInt() else -1
+                            val text = if (p.count > 0) "$pct% · ${p.index}/${p.count}" + (if (p.speed > 0) " · ${fmtBytes(p.speed)}/s" else "")
+                            else p.phase
+                            nm.notify(notifId, progressNotification("Backing up photos", text, pct))
+                        } catch (_: Exception) {
+                        }
+                    }
+                }, { isStopped }).run()
+            }
+            ok = r.errors.isEmpty()
+            msg = r.summary()
+        } catch (e: SyncAbort) {
+            ok = false
+            msg = e.message ?: "Stopped"
+        } catch (e: Exception) {
+            ok = false
+            msg = friendlyError(e)
+        }
+        if (isStopped && !msg.startsWith("Stopped")) msg = "Stopped"
+        logger.add(if (ok) LogType.END else LogType.FAILED, msg)
+        logger.trim()
+        SettingsStore.update { it.copy(photos = it.photos.copy(lastRun = System.currentTimeMillis(), lastResult = msg, lastOk = ok)) }
+        if (!ok && !isStopped && (manual || !isUnreachable(msg))) {
+            try {
+                nm.notify(
+                    notifId + 1,
+                    NotificationCompat.Builder(applicationContext, CH_RESULT)
+                        .setSmallIcon(android.R.drawable.stat_notify_error)
+                        .setContentTitle("Photo backup problem")
+                        .setContentText(msg)
+                        .setStyle(NotificationCompat.BigTextStyle().bigText(msg))
+                        .setAutoCancel(true)
+                        .setContentIntent(openApp())
+                        .build()
+                )
+            } catch (_: Exception) {
+            }
         }
     }
 

@@ -201,7 +201,7 @@ private fun App(hasStorage: Boolean, grantStorage: () -> Unit, hasLan: Boolean, 
     ) { pad ->
         Box(Modifier.fillMaxSize().padding(pad).consumeWindowInsets(pad)) {
             when (tab) {
-                Tab.PHOTOS -> PhotosScreen()
+                Tab.PHOTOS -> PhotosScreen(hasStorage, grantStorage, { tab = Tab.SETTINGS }, { screen = Screen.Log(PHOTOS_ID) })
                 Tab.FOLDERS -> HomeScreen(hasStorage, grantStorage, hasLan, grantLan, { screen = Screen.Edit(it) }, { screen = Screen.Log(it) })
                 Tab.SETTINGS -> SettingsScreen { screen = Screen.Log(null) }
             }
@@ -223,22 +223,217 @@ private val PhotoIcon = pathIcon(
 // ---------------------------------------------------------------- Photos
 
 @Composable
-private fun PhotosScreen() {
-    Scaffold(topBar = { TopAppBar(title = { Text("Photos") }) }) { pad ->
+private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSettings: () -> Unit, openLog: () -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val settings by SettingsStore.settings.collectAsState()
+    val running by SyncStatus.running.collectAsState()
+    val progress = running[PHOTOS_ID]
+    val saved = settings.photos
+    var ps by remember { mutableStateOf(saved) }
+    var pickPhone by remember { mutableStateOf(false) }
+    var pickPc by remember { mutableStateOf(false) }
+    var previewing by remember { mutableStateOf(false) }
+    var preview by remember { mutableStateOf<Result<List<BackupItem>>?>(null) }
+    var confirmForget by remember { mutableStateOf(false) }
+    val storageRoot = remember { Environment.getExternalStorageDirectory().absolutePath }
+    val pcReady = settings.pc.isSet && cleanShare(settings.pc.share).isNotEmpty()
+    fun clean(p: PhotoSettings) = p.copy(phoneFolder = p.phoneFolder.trim().trimEnd('/'), pcFolder = cleanPath(p.pcFolder))
+    val setup = { p: PhotoSettings -> listOf(p.phoneFolder, p.pcFolder, p.auto, p.intervalMin, p.wifiOnly, p.chargingOnly) }
+    val dirty = setup(clean(ps)) != setup(saved) || !saved.configured
+    val canRun = pcReady && saved.configured && !dirty
+    val dim = MaterialTheme.colorScheme.onSurfaceVariant
+
+    Scaffold(topBar = {
+        TopAppBar(title = { Text("Photos") }, actions = { TextButton(onClick = openLog) { Text("Log") } })
+    }) { pad ->
         Column(
-            Modifier.fillMaxSize().padding(pad).padding(32.dp),
-            verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally,
+            Modifier.fillMaxSize().padding(pad).imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Icon(PhotoIcon, null, Modifier.size(64.dp), tint = MaterialTheme.colorScheme.primary)
-            Spacer(Modifier.height(16.dp))
-            Text("Photo backup is coming", style = MaterialTheme.typography.titleLarge)
-            Spacer(Modifier.height(8.dp))
-            Text(
-                "Soon this tab will back up your camera photos and videos to your PC. Nothing here is active yet.",
-                textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            if (!hasStorage) Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+                Column(Modifier.padding(16.dp)) {
+                    Text("Storage permission needed", fontWeight = FontWeight.Bold)
+                    Text("To read your photos, allow \"All files access\" for SMB Sync.")
+                    Spacer(Modifier.height(8.dp))
+                    Button(onClick = grantStorage) { Text("Open settings") }
+                }
+            }
+            if (!pcReady) Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+                Column(Modifier.padding(16.dp)) {
+                    Text("Save your PC first", fontWeight = FontWeight.Bold)
+                    Text("Photo backup uses the PC saved in Settings (address, share and login).")
+                    Spacer(Modifier.height(8.dp))
+                    Button(onClick = openSettings) { Text("Open Settings") }
+                }
+            }
+
+            // Status and actions
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp)) {
+                    Text("Photo backup", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Copies new photos and videos to your PC at full quality. Never deletes or replaces anything, on the phone or the PC.",
+                        style = MaterialTheme.typography.bodySmall, color = dim,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    if (progress != null) TransferStats(progress)
+                    else if (saved.lastRun > 0) Text(
+                        "${saved.lastResult} · ${DateUtils.getRelativeTimeSpanString(saved.lastRun)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (saved.lastOk) dim else MaterialTheme.colorScheme.error,
+                    )
+                    else Text("Never backed up", style = MaterialTheme.typography.bodySmall, color = dim)
+                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (progress != null) OutlinedButton(onClick = { Scheduler.stop(ctx, PHOTOS_ID) }) { Text("Stop") }
+                        else Button(enabled = canRun, onClick = { Scheduler.syncNow(ctx, PHOTOS_ID) }) { Text("Back up now") }
+                        Spacer(Modifier.width(8.dp))
+                        OutlinedButton(enabled = canRun && progress == null && !previewing, onClick = {
+                            previewing = true
+                            preview = null
+                            scope.launch {
+                                preview = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        Smb(saved.target(settings.pc)).use { smb ->
+                                            // Preview reads only; it works on a copy of the memory file so nothing is recorded.
+                                            val tmp = File(ctx.cacheDir, "photo_preview_state.tsv")
+                                            PairStore.stateFile(PHOTOS_ID).let { if (it.exists()) it.copyTo(tmp, true) else tmp.delete() }
+                                            try {
+                                                PhotoBackup(File(saved.phoneFolder), smb, tmp).plan()
+                                            } finally {
+                                                tmp.delete()
+                                            }
+                                        }
+                                    }
+                                }
+                                previewing = false
+                            }
+                        }) { Text("Preview") }
+                        Spacer(Modifier.width(12.dp))
+                        if (previewing) CircularProgressIndicator(Modifier.height(20.dp).width(20.dp), strokeWidth = 2.dp)
+                    }
+                    if (dirty) Text(if (saved.configured) "Save the setup below first." else "Choose the folders below and tap Save setup to start.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+            }
+
+            Section("Back up from this phone folder")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { Field("Phone folder", ps.phoneFolder, "$storageRoot/DCIM") { ps = ps.copy(phoneFolder = it) } }
+                Spacer(Modifier.width(8.dp))
+                OutlinedButton(onClick = { pickPhone = true }) { Text("Browse") }
+            }
+            Text("Subfolders are included. Hidden and unfinished files (starting with a dot) are skipped.", style = MaterialTheme.typography.bodySmall, color = dim)
+
+            Section("To this folder on the PC")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) {
+                    Field("Folder inside the share \"${cleanShare(settings.pc.share)}\"", ps.pcFolder, "e.g. Phone backup") { ps = ps.copy(pcFolder = it) }
+                }
+                Spacer(Modifier.width(8.dp))
+                OutlinedButton(enabled = pcReady, onClick = { pickPc = true }) { Text("Browse") }
+            }
+
+            Section("When to back up")
+            Toggle("Automatic backup", if (ps.auto) "Runs about every ${fmtInterval(ps.intervalMin)}." else "Off: only when you tap Back up now.", ps.auto) { ps = ps.copy(auto = it) }
+            if (ps.auto) {
+                Picker("How often", "Every " + fmtInterval(ps.intervalMin), PHOTO_INTERVALS.map { "Every " + fmtInterval(it) }) { ps = ps.copy(intervalMin = PHOTO_INTERVALS[it]) }
+                Toggle("Only on Wi-Fi", "Skip automatic backup on mobile data.", ps.wifiOnly) { ps = ps.copy(wifiOnly = it) }
+                Toggle("Only while charging", null, ps.chargingOnly) { ps = ps.copy(chargingOnly = it) }
+            }
+            Button(enabled = dirty, modifier = Modifier.fillMaxWidth(), onClick = {
+                val c = clean(ps)
+                val moved = c.phoneFolder != saved.phoneFolder || c.pcFolder != saved.pcFolder
+                // The "already backed up" memory belongs to one pair of folders.
+                if (moved) PairStore.resetState(PHOTOS_ID)
+                SettingsStore.update { it.copy(photos = it.photos.copy(
+                    phoneFolder = c.phoneFolder, pcFolder = c.pcFolder, auto = c.auto,
+                    intervalMin = c.intervalMin, wifiOnly = c.wifiOnly, chargingOnly = c.chargingOnly, configured = true,
+                )) }
+                Scheduler.applyPhotos(ctx, SettingsStore.settings.value.photos)
+                ps = SettingsStore.settings.value.photos
+            }) { Text(if (dirty) "Save setup" else "Setup saved") }
+            TextButton(onClick = { confirmForget = true }) { Text("Forget what was backed up (check every file again)") }
+            Spacer(Modifier.height(24.dp))
         }
     }
+
+    if (pickPhone) FolderPicker(
+        "Choose phone folder",
+        ps.phoneFolder.removePrefix(storageRoot).trim('/'),
+        { rel ->
+            (File(storageRoot, rel).listFiles() ?: throw IllegalStateException("Can't read this folder. Grant \"All files access\" first."))
+                .filter { it.isDirectory && !it.name.startsWith(".") }.map { it.name }.sortedBy { it.lowercase() }
+        },
+        { rel -> ps = ps.copy(phoneFolder = if (rel.isEmpty()) storageRoot else "$storageRoot/$rel"); pickPhone = false },
+        { pickPhone = false },
+    )
+    if (pickPc) FolderPicker(
+        "Choose PC folder",
+        cleanPath(ps.pcFolder),
+        { rel ->
+            Smb(settings.pc.asPair()).use { smb ->
+                try {
+                    smb.connect()
+                    smb.list(rel).filter { it.dir && !it.hidden }.map { it.name }.sortedBy { it.lowercase() }
+                } catch (e: Exception) {
+                    throw IllegalStateException(friendlyError(e))
+                }
+            }
+        },
+        { rel -> ps = ps.copy(pcFolder = rel); pickPc = false },
+        { pickPc = false },
+        create = { rel ->
+            Smb(settings.pc.asPair()).use { smb ->
+                try {
+                    smb.connect()
+                    smb.mkdirs(rel)
+                } catch (e: Exception) {
+                    throw IllegalStateException(friendlyError(e))
+                }
+            }
+        },
+    )
+    preview?.let { res ->
+        AlertDialog(
+            onDismissRequest = { preview = null },
+            title = { Text("Preview") },
+            text = {
+                val items = res.getOrNull()
+                if (items == null) Text(friendlyError(res.exceptionOrNull()!!), color = MaterialTheme.colorScheme.error)
+                else if (items.isEmpty()) Text("Nothing new. Everything in this folder is already on the PC.")
+                else Column {
+                    Text("${items.size} files, ${fmtBytes(items.sumOf { it.size })} would be copied. Nothing would be deleted.")
+                    val renamed = items.count { it.renamed }
+                    if (renamed > 0) Text(
+                        "$renamed of them clash with a different file of the same name on the PC; those get a new name like \"IMG (2).jpg\" and the PC file is kept.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    LazyColumn(Modifier.height(280.dp)) {
+                        items(items.take(300)) { it ->
+                            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+                                Text(if (it.renamed) "${it.rel} → ${it.target.substringAfterLast('/')}" else it.rel,
+                                    Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                                Spacer(Modifier.width(8.dp))
+                                Text(fmtBytes(it.size), style = MaterialTheme.typography.bodySmall, color = dim)
+                            }
+                        }
+                        if (items.size > 300) item { Text("…and ${items.size - 300} more", style = MaterialTheme.typography.bodySmall, color = dim) }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { preview = null }) { Text("Close") } },
+        )
+    }
+    if (confirmForget) AlertDialog(
+        onDismissRequest = { confirmForget = false },
+        title = { Text("Check every file again?") },
+        text = { Text("The next backup compares every photo with the PC again. Files already there are skipped; nothing is deleted.") },
+        confirmButton = { TextButton(onClick = { PairStore.resetState(PHOTOS_ID); confirmForget = false }) { Text("Forget") } },
+        dismissButton = { TextButton(onClick = { confirmForget = false }) { Text("Cancel") } },
+    )
 }
 
 // ---------------------------------------------------------------- Settings
@@ -294,6 +489,8 @@ private fun SettingsScreen(onAllLogs: () -> Unit) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Button(enabled = dirty, onClick = {
                     val clean = pc.copy(host = pc.host.trim(), share = cleanShare(pc.share), username = pc.username.trim())
+                    // Photo backup remembers what is on the old PC; a different PC or share means checking again.
+                    if (clean.host != settings.pc.host || clean.share != settings.pc.share) PairStore.resetState(PHOTOS_ID)
                     SettingsStore.update { it.copy(pc = clean) }
                     pc = clean
                 }) { Text("Save PC") }
@@ -1073,6 +1270,8 @@ private fun HostPicker(onPick: (String) -> Unit, onDismiss: () -> Unit) {
 
 // ---------------------------------------------------------------- Log
 
+private fun logName(id: String) = if (id == PHOTOS_ID) "Photo backup" else PairStore.get(id)?.name ?: ""
+
 private class LogRun(
     val start: LogEntry?, val end: LogEntry?, val rows: List<LogEntry>,
     val pairId: String, val pairName: String,
@@ -1139,9 +1338,10 @@ private fun LogScreen(id: String?, onDone: () -> Unit) {
     LaunchedEffect(isRunning, version) {
         do {
             runs = withContext(Dispatchers.IO) {
-                val ids = if (id == null) PairStore.pairs.value.map { it.id } else listOf(id)
+                val ids = if (id == null) PairStore.pairs.value.map { it.id } +
+                    listOf(PHOTOS_ID).filter { PairStore.logFile(it).exists() } else listOf(id)
                 ids.flatMap { pid ->
-                    groupRuns(SyncLog(PairStore.logFile(pid)).read(), pid, PairStore.get(pid)?.name ?: "")
+                    groupRuns(SyncLog(PairStore.logFile(pid)).read(), pid, logName(pid))
                 }.sortedByDescending { it.time }
             }
             if (isRunning) kotlinx.coroutines.delay(1500)
@@ -1151,7 +1351,7 @@ private fun LogScreen(id: String?, onDone: () -> Unit) {
         TopAppBar(
             title = {
                 Text(
-                    if (id == null) "All logs" else "Log – ${PairStore.get(id)?.name ?: ""}",
+                    if (id == null) "All logs" else "Log – ${logName(id)}",
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             },
