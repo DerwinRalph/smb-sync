@@ -14,7 +14,12 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -411,15 +416,9 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
                     )
                     Spacer(Modifier.height(8.dp))
-                    LazyColumn(Modifier.height(280.dp)) {
-                        items(items.take(300)) { it ->
-                            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
-                                Text(if (it.renamed) "${it.rel} → ${it.target.substringAfterLast('/')}" else it.rel,
-                                    Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
-                                Spacer(Modifier.width(8.dp))
-                                Text(fmtBytes(it.size), style = MaterialTheme.typography.bodySmall, color = dim)
-                            }
-                        }
+                    Text("Tap a file to open it.", style = MaterialTheme.typography.bodySmall, color = dim)
+                    LazyColumn(Modifier.height(420.dp)) {
+                        items(items.take(300), key = { it.rel }) { PreviewRow(saved.phoneFolder, it) }
                         if (items.size > 300) item { Text("…and ${items.size - 300} more", style = MaterialTheme.typography.bodySmall, color = dim) }
                     }
                 }
@@ -464,13 +463,12 @@ private fun SettingsScreen(onAllLogs: () -> Unit) {
                 Spacer(Modifier.width(8.dp))
                 OutlinedButton(onClick = { pickHost = true }) { Text("Find") }
             }
+            LoginFields(pc.username, pc.password) { u, pw -> pc = pc.copy(username = u, password = pw) }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { Field("Share name", pc.share, "tap Browse to pick") { pc = pc.copy(share = it) } }
                 Spacer(Modifier.width(8.dp))
                 OutlinedButton(onClick = { pickShare = true }) { Text("Browse") }
             }
-            Field("Username", pc.username, "Windows account (blank = guest)") { pc = pc.copy(username = it) }
-            PasswordField(pc.password) { pc = pc.copy(password = it) }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedButton(enabled = !testing, onClick = {
                     testing = true
@@ -533,6 +531,87 @@ private fun testConnection(p: SyncPair): Pair<Boolean, String> = try {
     }
 } catch (e: Exception) {
     false to friendlyError(e)
+}
+
+/**
+ * Login for the PC, asked before the share because listing shares needs it. "Guest" hides and clears the
+ * fields; leaving both fields blank also connects as guest.
+ */
+@Composable
+private fun LoginFields(username: String, password: String, onChange: (String, String) -> Unit) {
+    var guest by remember { mutableStateOf(username.isBlank() && password.isBlank()) }
+    // Details filled in from elsewhere (e.g. "Use saved PC") switch guest off so they can be seen.
+    LaunchedEffect(username, password) { if (username.isNotBlank() || password.isNotBlank()) guest = false }
+    Toggle(
+        "Guest (no login)",
+        if (guest) "Connects without a username. Most Windows PCs need your login instead."
+        else "Your Windows account. Leaving both blank also connects as guest.",
+        guest,
+    ) {
+        guest = it
+        if (it) onChange("", "")
+    }
+    if (!guest) {
+        Field("Username", username, "Windows account") { onChange(it, password) }
+        PasswordField(password) { onChange(username, it) }
+    }
+}
+
+private fun isVideoName(name: String) = name.substringAfterLast('.', "").lowercase() in
+    setOf("mp4", "mov", "mkv", "webm", "3gp", "avi", "m4v")
+
+/** One file in the backup preview: thumbnail, name, folder and size. Tapping opens it in the phone's viewer. */
+@Composable
+private fun PreviewRow(root: String, item: BackupItem) {
+    val ctx = LocalContext.current
+    val cs = MaterialTheme.colorScheme
+    val file = remember(item.rel) { File(root, item.rel) }
+    var thumb by remember(item.rel) { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
+    LaunchedEffect(item.rel) {
+        thumb = withContext(Dispatchers.IO) {
+            try {
+                val size = android.util.Size(192, 192)
+                (if (isVideoName(file.name)) android.media.ThumbnailUtils.createVideoThumbnail(file, size, null)
+                else android.media.ThumbnailUtils.createImageThumbnail(file, size, null)).asImageBitmap()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+    Row(
+        Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small).clickable { openOnPhone(ctx, file) }.padding(vertical = 6.dp, horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(56.dp).clip(MaterialTheme.shapes.small).background(cs.surfaceVariant), contentAlignment = Alignment.Center) {
+            thumb?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
+            if (isVideoName(file.name)) Text("▶", color = Color.White, style = MaterialTheme.typography.titleMedium)
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(file.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+            val folder = item.rel.substringBeforeLast('/', "")
+            Text(
+                listOfNotNull(folder.ifEmpty { null }, fmtBytes(item.size)).joinToString(" · "),
+                style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant,
+            )
+            if (item.renamed) Text(
+                "Saved as ${item.target.substringAfterLast('/')}", style = MaterialTheme.typography.bodySmall, color = cs.error,
+            )
+        }
+    }
+}
+
+/** Opens a phone file in whatever app handles it (Gallery for photos and videos). */
+private fun openOnPhone(ctx: android.content.Context, f: File) {
+    try {
+        val uri = androidx.core.content.FileProvider.getUriForFile(ctx, ctx.packageName + ".files", f)
+        val mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase()) ?: "*/*"
+        ctx.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+    } catch (e: Exception) {
+        android.widget.Toast.makeText(ctx, "Can't open ${f.name}: ${e.message}", android.widget.Toast.LENGTH_SHORT).show()
+    }
 }
 
 @Composable
@@ -805,13 +884,12 @@ private fun EditScreen(id: String?, onDone: () -> Unit) {
                 Spacer(Modifier.width(8.dp))
                 OutlinedButton(onClick = { pickHost = true }) { Text("Find") }
             }
+            LoginFields(p.username, p.password) { u, pw -> p = p.copy(username = u, password = pw) }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { Field("Share name", p.share, "tap Browse to pick") { p = p.copy(share = it) } }
                 Spacer(Modifier.width(8.dp))
                 OutlinedButton(onClick = { pickShare = true }) { Text("Browse") }
             }
-            Field("Username", p.username, "Windows account (blank = guest)") { p = p.copy(username = it) }
-            PasswordField(p.password) { p = p.copy(password = it) }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { Field("Folder inside the share", p.remotePath, "blank = whole share") { p = p.copy(remotePath = it) } }
                 Spacer(Modifier.width(8.dp))
