@@ -26,6 +26,12 @@ swapping. `output\.shrinker\shrinker.log` is the activity log.
 `status.json` is rewritten every 2 s while a video is being shrunk (and once when that stops); the SMB Sync
 app shows that progress on the Photos tab. Nothing is written while idle.
 
+The table above is the default. The phone's **Settings → Shrink videos** can change it per backup folder
+(sent in the marker's `"shrink"` object): only videos bigger than N MB, only above a resolution, shrink to
+720p/1080p/1440p, HDR kept / converted to normal (tone-mapped with zscale) / skipped, slow motion on or off,
+quality (cq 32 / 28 / 24) and the minimum saving. Results remember the settings they were made with; when the
+settings change, the affected videos are looked at again and their copies remade or removed.
+
 ## Safety
 
 - Refuses to start if the output folder is inside the source folder, or the other way round.

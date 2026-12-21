@@ -258,6 +258,18 @@ data class PhotoSettings(
     /** Every this many days the next backup compares every file with the PC again (0 = never). */
     val recheckDays: Int = 10,
     val lastRecheck: Long = 0,
+    /** What to shrink (sent to the PC in the marker): only videos bigger than this many MB (0 = any) … */
+    val minSizeMb: Int = 0,
+    /** … whose short side is above this (0 = any) … */
+    val aboveP: Int = 0,
+    /** … to at most this many pixels on the short side. */
+    val targetP: Int = 1080,
+    /** "keep" (stay HDR), "normal" (convert) or "skip". */
+    val hdrMode: String = "keep",
+    val shrinkSlowMo: Boolean = false,
+    /** "smaller", "balanced" or "higher". */
+    val quality: String = "balanced",
+    val minSavingPercent: Int = 20,
 ) {
     /** The PC side of a photo backup, shaped like a folder pair so [Smb] can use it. */
     fun target(pc: SavedPc) = pc.asPair().copy(remotePath = pcFolder)
@@ -309,6 +321,9 @@ object SettingsStore {
                             configured = j.optBoolean("configured", false),
                             shrinkVideos = j.optBoolean("shrinkVideos", true),
                             recheckDays = j.optInt("recheckDays", 10), lastRecheck = j.optLong("lastRecheck"),
+                            minSizeMb = j.optInt("minSizeMb", 0), aboveP = j.optInt("aboveP", 0), targetP = j.optInt("targetP", 1080),
+                            hdrMode = j.optString("hdrMode", "keep"), shrinkSlowMo = j.optBoolean("shrinkSlowMo", false),
+                            quality = j.optString("quality", "balanced"), minSavingPercent = j.optInt("minSavingPercent", 20),
                         )
                     } ?: PhotoSettings(),
                 )
@@ -334,6 +349,8 @@ object SettingsStore {
                 put("intervalMin", p.intervalMin); put("wifiOnly", p.wifiOnly); put("chargingOnly", p.chargingOnly)
                 put("lastRun", p.lastRun); put("lastResult", p.lastResult); put("lastOk", p.lastOk); put("configured", p.configured); put("shrinkVideos", p.shrinkVideos)
                 put("recheckDays", p.recheckDays); put("lastRecheck", p.lastRecheck)
+                put("minSizeMb", p.minSizeMb); put("aboveP", p.aboveP); put("targetP", p.targetP); put("hdrMode", p.hdrMode)
+                put("shrinkSlowMo", p.shrinkSlowMo); put("quality", p.quality); put("minSavingPercent", p.minSavingPercent)
             })
         }
         val target = file ?: return

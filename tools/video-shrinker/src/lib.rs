@@ -280,20 +280,111 @@ pub fn probe(cfg: &Config, path: &Path) -> Result<Probe, String> {
     parse_probe(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// How HDR videos are handled.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HdrMode {
+    /// 10-bit HDR copy with the same HDR tags.
+    Keep,
+    /// Ordinary (SDR, 8-bit BT.709) copy, tone-mapped.
+    Normal,
+    /// Leave HDR videos alone.
+    Skip,
+}
+
+/// What to shrink and how, as chosen on the phone (stored in the folder's marker under "shrink").
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShrinkSettings {
+    /// Only videos bigger than this (0 = any size).
+    pub min_size_mb: u64,
+    /// Only videos whose short side is above this many pixels (0 = any).
+    pub above: u32,
+    /// Copies are at most this many pixels on the short side.
+    pub target: u32,
+    pub hdr: HdrMode,
+    /// Shrink slow-motion (high frame rate) videos too.
+    pub slow_motion: bool,
+    /// NVENC constant quality: lower is better quality and bigger.
+    pub cq: u32,
+    /// A copy is kept only if it saves at least this fraction.
+    pub min_saving: f64,
+}
+
+impl Default for ShrinkSettings {
+    fn default() -> Self {
+        ShrinkSettings { min_size_mb: 0, above: 0, target: 1080, hdr: HdrMode::Keep, slow_motion: false, cq: 28, min_saving: 0.2 }
+    }
+}
+
+impl ShrinkSettings {
+    /// From the marker's "shrink" object; anything missing or odd keeps its default.
+    pub fn from_json(v: &serde_json::Value) -> Self {
+        let d = ShrinkSettings::default();
+        let o = &v["shrink"];
+        let num = |k: &str| o[k].as_u64();
+        ShrinkSettings {
+            min_size_mb: num("minSizeMb").unwrap_or(d.min_size_mb),
+            above: num("above").map(|x| x as u32).unwrap_or(d.above),
+            target: num("target").map(|x| x as u32).filter(|t| [720, 1080, 1440].contains(t)).unwrap_or(d.target),
+            hdr: match o["hdr"].as_str() {
+                Some("normal") => HdrMode::Normal,
+                Some("skip") => HdrMode::Skip,
+                _ => HdrMode::Keep,
+            },
+            slow_motion: o["slowMotion"].as_bool().unwrap_or(d.slow_motion),
+            cq: match o["quality"].as_str() {
+                Some("smaller") => 32,
+                Some("higher") => 24,
+                _ => d.cq,
+            },
+            min_saving: num("minSavingPercent").map(|p| (p.min(90) as f64) / 100.0).unwrap_or(d.min_saving),
+        }
+    }
+
+    /// The settings of a backup folder, from its marker.
+    pub fn for_folder(src: &Path) -> Self {
+        fs::read_to_string(src.join(APP_DIR).join(MARKER))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .map(|v| ShrinkSettings::from_json(&v))
+            .unwrap_or_default()
+    }
+
+    /// Recorded with every result; a different key means the video is looked at again. The defaults give
+    /// "" so results from before these settings existed still count.
+    pub fn key(&self) -> String {
+        if *self == ShrinkSettings::default() {
+            return String::new();
+        }
+        format!(
+            "s{}-a{}-t{}-h{:?}-m{}-q{}-v{}",
+            self.min_size_mb, self.above, self.target, self.hdr, self.slow_motion, self.cq, (self.min_saving * 100.0).round()
+        )
+    }
+}
+
+/// How a copy is made.
+#[derive(Debug, PartialEq, Clone)]
+pub enum Mode {
+    /// Ordinary video.
+    Sdr,
+    /// Stays HDR with this transfer (HLG or PQ).
+    Hdr(String),
+    /// HDR made into an ordinary video.
+    ToSdr,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Decision {
-    /// Make a 1080p copy. `Some(transfer)` for HDR: the copy stays 10-bit HDR with that transfer.
-    Encode(Option<String>),
+    Encode(Mode),
     Keep(String),
 }
 
 pub const HLG: &str = "arib-std-b67";
 pub const PQ: &str = "smpte2084";
 
-/// Which videos get a 1080p copy. HDR (HLG or PQ) gets a 10-bit HDR copy; slow motion is left alone, and
-/// so are videos that are already small or whose colours can't be told for sure.
-pub fn decide(p: &Probe) -> Decision {
-    if p.capture_fps.map_or(false, |f| f > 60.5) {
+/// Whether to make a copy of a video of `size` bytes, following the folder's settings.
+pub fn decide(p: &Probe, size: u64, s: &ShrinkSettings) -> Decision {
+    if !s.slow_motion && p.capture_fps.map_or(false, |f| f > 60.5) {
         return Decision::Keep("slow-motion video".into());
     }
     if p.width == 0 || p.height == 0 || p.duration <= 0.0 {
@@ -305,11 +396,27 @@ pub fn decide(p: &Probe) -> Decision {
         // Wide colours with no HDR tag: unclear how to keep the look, so leave it alone.
         return Decision::Keep("BT.2020 colours without an HDR tag".into());
     }
-    let short_side = p.width.min(p.height);
-    if short_side <= 1080 && p.codec == "hevc" && p.bitrate.map_or(false, |b| b <= 12_000_000) {
-        return Decision::Keep("already 1080p HEVC".into());
+    if hdr && s.hdr == HdrMode::Skip {
+        return Decision::Keep("HDR video".into());
     }
-    Decision::Encode(if hdr { Some(t.to_string()) } else { None })
+    if s.min_size_mb > 0 && size < s.min_size_mb * 1_000_000 {
+        return Decision::Keep(format!("smaller than {} MB", s.min_size_mb));
+    }
+    let short_side = p.width.min(p.height);
+    if s.above > 0 && short_side <= s.above {
+        return Decision::Keep(format!("not above {}p", s.above));
+    }
+    let to_sdr = hdr && s.hdr == HdrMode::Normal;
+    if !to_sdr && short_side <= s.target && p.codec == "hevc" && p.bitrate.map_or(false, |b| b <= 12_000_000) {
+        return Decision::Keep("already small".into());
+    }
+    Decision::Encode(if to_sdr {
+        Mode::ToSdr
+    } else if hdr {
+        Mode::Hdr(t.to_string())
+    } else {
+        Mode::Sdr
+    })
 }
 
 // ------------------------------------------------------------------ manifest
@@ -330,6 +437,9 @@ pub struct Entry {
     #[serde(default)]
     pub reason: String,
     pub at: u64,
+    /// The settings used ([`ShrinkSettings::key`]); empty = the defaults.
+    #[serde(default)]
+    pub key: String,
 }
 
 pub fn manifest_path(state: &Path) -> PathBuf {
@@ -357,27 +467,32 @@ pub fn append_manifest(path: &Path, e: &Entry) -> std::io::Result<()> {
 
 // ------------------------------------------------------------------ encoding
 
-/// The command tested on the real library (see the plan): HEVC on the GPU, at most 1080p on the short
-/// side, audio copied untouched, metadata (date, GPS) kept. With `hdr` (the source's transfer, HLG or PQ)
-/// the copy is 10-bit Main10 with the BT.2020 / HDR tags set on the frames (hevc_nvenc ignores -color_trc).
-pub fn ffmpeg_args(input: &Path, output: &Path, gpu_decode: bool, hdr: Option<&str>) -> Vec<String> {
+/// The command tested on the real library (see the plan): HEVC on the GPU, at most `target` pixels on the
+/// short side, audio copied untouched, metadata (date, GPS) kept. HDR copies are 10-bit Main10 with the
+/// BT.2020 / HDR tags set on the frames (hevc_nvenc ignores -color_trc); ToSdr tone-maps to BT.709.
+pub fn ffmpeg_args(input: &Path, output: &Path, gpu_decode: bool, mode: &Mode, target: u32, cq: u32) -> Vec<String> {
     let mut a: Vec<String> = vec!["-y".into(), "-hide_banner".into(), "-loglevel".into(), "error".into()];
     if gpu_decode {
         a.extend(["-hwaccel".into(), "cuda".into()]);
     }
     a.extend(["-i".into(), input.to_string_lossy().into()]);
-    let scale = "scale='if(gt(iw,ih),-2,min(1080,iw))':'if(gt(iw,ih),min(1080,ih),-2)'";
-    let vf = match hdr {
-        Some(t) => format!("{scale},setparams=color_primaries=bt2020:color_trc={t}:colorspace=bt2020nc"),
-        None => scale.to_string(),
+    let scale = format!("scale='if(gt(iw,ih),-2,min({target},iw))':'if(gt(iw,ih),min({target},ih),-2)'");
+    let vf = match mode {
+        Mode::Hdr(t) => format!("{scale},setparams=color_primaries=bt2020:color_trc={t}:colorspace=bt2020nc"),
+        Mode::ToSdr => format!(
+            "{scale},zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,\
+             zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+        ),
+        Mode::Sdr => scale,
     };
+    let cq = cq.to_string();
     for s in [
-        "-map", "0:v:0", "-map", "0:a?", "-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "28", "-b:v", "0",
+        "-map", "0:v:0", "-map", "0:a?", "-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", &cq, "-b:v", "0",
         "-maxrate", "12M", "-bufsize", "24M", "-vf", &vf,
     ] {
         a.push(s.into());
     }
-    if hdr.is_some() {
+    if matches!(mode, Mode::Hdr(_)) {
         a.extend(["-pix_fmt", "p010le", "-profile:v", "main10"].map(String::from));
     }
     for s in ["-tag:v", "hvc1", "-c:a", "copy", "-map_metadata", "0", "-movflags", "+faststart", "-f", "mp4"] {
@@ -421,6 +536,8 @@ pub struct Ctx<'a> {
     pub state: PathBuf,
     /// This folder's live status file.
     pub status: PathBuf,
+    /// What to shrink and how (from the folder's marker).
+    pub settings: ShrinkSettings,
     pub log: &'a mut dyn FnMut(&str),
     pub stop: &'a dyn Fn() -> bool,
     /// Live status for the phone; `None` in tests that don't need it.
@@ -480,8 +597,8 @@ pub fn run_once(ctx: &mut Ctx, dry_run: bool) -> Result<Summary, String> {
     let mut todo = Vec::new();
     for f in find_videos(&ctx.src) {
         if let Some(e) = done.get(&f.rel) {
-            if e.src_size == f.size && e.src_mtime == f.mtime {
-                continue; // already handled this exact version
+            if e.src_size == f.size && e.src_mtime == f.mtime && e.key == ctx.settings.key() {
+                continue; // already handled this exact version with these settings
             }
         }
         if now.saturating_sub(f.mtime) < ctx.cfg.min_age_secs * 1000 {
@@ -625,7 +742,11 @@ fn process(ctx: &mut Ctx, f: &Found) -> Option<Entry> {
         out_sha256: String::new(),
         reason: String::new(),
         at: now_ms(),
+        key: ctx.settings.key(),
     };
+    let target = ctx.out.join(f.rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    // A copy made earlier with other settings no longer counts.
+    let drop_old_copy = |ctx: &Ctx| remove_in_output(&ctx.out, &target);
     let unchanged = || fs::metadata(&f.path).map(|m| m.len() == f.size && mtime_ms(&m) == f.mtime).unwrap_or(false);
 
     entry.src_sha256 = match sha256_file(&f.path) {
@@ -646,17 +767,23 @@ fn process(ctx: &mut Ctx, f: &Found) -> Option<Entry> {
             return Some(entry);
         }
     };
-    let hdr = match decide(&p) {
+    let settings = ctx.settings.clone();
+    let mode = match decide(&p, f.size, &settings) {
         Decision::Keep(why) => {
+            drop_old_copy(ctx);
             entry.status = "keep".into();
             entry.reason = why;
             (ctx.log)(&format!("keep   {} ({})", f.rel, entry.reason));
             return Some(entry);
         }
-        Decision::Encode(hdr) => hdr,
+        Decision::Encode(m) => m,
+    };
+    let hdr_label = match &mode {
+        Mode::Hdr(_) => " HDR",
+        Mode::ToSdr => " HDR->normal",
+        Mode::Sdr => "",
     };
 
-    let target = ctx.out.join(f.rel.replace('/', std::path::MAIN_SEPARATOR_STR));
     let dir = target.parent().unwrap().to_path_buf();
     if let Err(e) = fs::create_dir_all(&dir) {
         entry.reason = format!("can't create {}: {e}", dir.display());
@@ -666,18 +793,18 @@ fn process(ctx: &mut Ctx, f: &Found) -> Option<Entry> {
     let started = std::time::Instant::now();
     (ctx.log)(&format!(
         "encode {} ({}x{} {}{}, {:.1} MB)",
-        f.rel, p.width, p.height, p.codec, if hdr.is_some() { " HDR" } else { "" }, f.size as f64 / 1e6
+        f.rel, p.width, p.height, p.codec, hdr_label, f.size as f64 / 1e6
     ));
 
     ctx.live(|s| {
         s.state = "encoding".into();
-        s.hdr = hdr.is_some();
+        s.hdr = matches!(mode, Mode::Hdr(_));
         s.file_seconds = p.duration;
     });
     let mut err = String::new();
     let mut ok = false;
     for gpu_decode in [true, false] {
-        match run_ffmpeg(ctx, ffmpeg_args(&f.path, &tmp, gpu_decode, hdr.as_deref()), p.duration) {
+        match run_ffmpeg(ctx, ffmpeg_args(&f.path, &tmp, gpu_decode, &mode, settings.target, settings.cq), p.duration) {
             Ok(()) => {
                 ok = true;
                 break;
@@ -706,37 +833,38 @@ fn process(ctx: &mut Ctx, f: &Found) -> Option<Entry> {
     // Check the copy before trusting it.
     let check = probe(ctx.cfg, &tmp).and_then(|q| {
         let tol = (p.duration * 0.02).max(1.0);
+        let ten_bit = q.pix_fmt.contains("10");
         if q.codec != "hevc" {
             Err(format!("copy is {} not hevc", q.codec))
-        } else if let Some(t) = &hdr {
-            if q.transfer != *t || q.primaries != "bt2020" || !q.pix_fmt.contains("10") {
-                Err(format!("HDR copy lost its HDR ({} {} {})", q.pix_fmt, q.transfer, q.primaries))
-            } else if (q.duration - p.duration).abs() > tol {
-                Err(format!("copy is {:.1}s long, original {:.1}s", q.duration, p.duration))
-            } else if q.width.min(q.height) > 1080 {
-                Err(format!("copy is {}x{}", q.width, q.height))
-            } else {
-                Ok(q)
-            }
         } else if (q.duration - p.duration).abs() > tol {
             Err(format!("copy is {:.1}s long, original {:.1}s", q.duration, p.duration))
-        } else if q.width.min(q.height) > 1080 {
+        } else if q.width.min(q.height) > settings.target {
             Err(format!("copy is {}x{}", q.width, q.height))
         } else {
-            Ok(q)
+            match &mode {
+                Mode::Hdr(t) if q.transfer != *t || q.primaries != "bt2020" || !ten_bit => {
+                    Err(format!("HDR copy lost its HDR ({} {} {})", q.pix_fmt, q.transfer, q.primaries))
+                }
+                Mode::ToSdr if ten_bit || q.transfer == HLG || q.transfer == PQ => {
+                    Err(format!("normal copy is still HDR ({} {})", q.pix_fmt, q.transfer))
+                }
+                _ => Ok(q),
+            }
         }
     });
     if let Err(e) = check {
         remove_in_output(&ctx.out, &tmp);
+        drop_old_copy(ctx);
         entry.reason = e;
         (ctx.log)(&format!("failed {}: {}", f.rel, entry.reason));
         return Some(entry);
     }
     let out_size = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(u64::MAX);
-    if out_size as f64 > f.size as f64 * (1.0 - ctx.cfg.min_saving) {
+    if out_size as f64 > f.size as f64 * (1.0 - settings.min_saving) {
         remove_in_output(&ctx.out, &tmp);
+        drop_old_copy(ctx);
         entry.status = "keep".into();
-        entry.reason = format!("1080p copy would only save {:.0}%", 100.0 - out_size as f64 * 100.0 / f.size as f64);
+        entry.reason = format!("{}p copy would only save {:.0}%", settings.target, 100.0 - out_size as f64 * 100.0 / f.size as f64);
         (ctx.log)(&format!("keep   {} ({})", f.rel, entry.reason));
         return Some(entry);
     }
@@ -936,19 +1064,67 @@ mod tests {
     #[test]
     fn decisions() {
         let p = |w, h, c, t, f, b| parse_probe(&probe_json(w, h, c, t, f, b)).unwrap();
-        assert_eq!(decide(&p(3840, 2160, "hevc", "bt709", Some("30.000000"), 50_000_000)), Decision::Encode(None));
-        assert_eq!(decide(&p(1080, 1920, "h264", "bt709", None, 17_000_000)), Decision::Encode(None)); // 1080p H.264 still shrinks a lot
-        assert_eq!(decide(&p(3840, 2160, "hevc", HLG, None, 50_000_000)), Decision::Encode(Some(HLG.into()))); // HLG HDR
-        assert_eq!(decide(&p(3840, 2160, "hevc", PQ, None, 50_000_000)), Decision::Encode(Some(PQ.into()))); // PQ HDR
-        assert!(matches!(decide(&p(1920, 1080, "hevc", HLG, None, 8_000_000)), Decision::Keep(_))); // small HDR stays
-        assert!(matches!(decide(&p(3840, 2160, "hevc", HLG, Some("120.000000"), 50_000_000)), Decision::Keep(_))); // HDR slow-mo
+        let d = ShrinkSettings::default();
+        let mb = 1_000_000u64;
+        assert_eq!(decide(&p(3840, 2160, "hevc", "bt709", Some("30.000000"), 50_000_000), 40 * mb, &d), Decision::Encode(Mode::Sdr));
+        assert_eq!(decide(&p(1080, 1920, "h264", "bt709", None, 17_000_000), 40 * mb, &d), Decision::Encode(Mode::Sdr)); // 1080p H.264 still shrinks a lot
+        assert_eq!(decide(&p(3840, 2160, "hevc", HLG, None, 50_000_000), 40 * mb, &d), Decision::Encode(Mode::Hdr(HLG.into())));
+        assert_eq!(decide(&p(3840, 2160, "hevc", PQ, None, 50_000_000), 40 * mb, &d), Decision::Encode(Mode::Hdr(PQ.into())));
+        assert!(matches!(decide(&p(1920, 1080, "hevc", HLG, None, 8_000_000), 9 * mb, &d), Decision::Keep(_))); // small HDR stays
+        assert!(matches!(decide(&p(3840, 2160, "hevc", HLG, Some("120.000000"), 50_000_000), 40 * mb, &d), Decision::Keep(_))); // HDR slow-mo
         let mut wide = p(3840, 2160, "hevc", "", None, 50_000_000);
         wide.primaries = "bt2020".into();
-        assert!(matches!(decide(&wide), Decision::Keep(_))); // BT.2020 without a transfer tag
-        assert!(matches!(decide(&p(1920, 1080, "hevc", "bt709", Some("240.000000"), 40_000_000)), Decision::Keep(_))); // slow-mo
-        assert!(matches!(decide(&p(1920, 1080, "hevc", "bt709", None, 8_000_000)), Decision::Keep(_))); // already small
+        assert!(matches!(decide(&wide, 40 * mb, &d), Decision::Keep(_))); // BT.2020 without a transfer tag
+        assert!(matches!(decide(&p(1920, 1080, "hevc", "bt709", Some("240.000000"), 40_000_000), 40 * mb, &d), Decision::Keep(_))); // slow-mo
+        assert!(matches!(decide(&p(1920, 1080, "hevc", "bt709", None, 8_000_000), 9 * mb, &d), Decision::Keep(_))); // already small
         let q = p(2160, 3840, "hevc", "bt709", Some("60.000000"), 1);
         assert_eq!((q.width, q.height, q.capture_fps, q.duration), (2160, 3840, Some(60.0), 12.5));
+    }
+
+    #[test]
+    fn decisions_follow_the_phone_settings() {
+        let p = |w, h, c, t, f, b| parse_probe(&probe_json(w, h, c, t, f, b)).unwrap();
+        let mb = 1_000_000u64;
+        let uhd = p(3840, 2160, "hevc", "bt709", None, 50_000_000);
+        let hdr = p(3840, 2160, "hevc", HLG, None, 50_000_000);
+        let fhd_small = p(1920, 1080, "hevc", "bt709", None, 8_000_000);
+        let slow = p(1920, 1080, "hevc", "bt709", Some("240.000000"), 40_000_000);
+        let s = |f: fn(&mut ShrinkSettings)| {
+            let mut x = ShrinkSettings::default();
+            f(&mut x);
+            x
+        };
+        // Size filter.
+        assert_eq!(decide(&uhd, 40 * mb, &s(|x| x.min_size_mb = 50)), Decision::Keep("smaller than 50 MB".into()));
+        assert_eq!(decide(&uhd, 60 * mb, &s(|x| x.min_size_mb = 50)), Decision::Encode(Mode::Sdr));
+        // Only above a resolution.
+        assert_eq!(decide(&uhd, 60 * mb, &s(|x| x.above = 2160)), Decision::Keep("not above 2160p".into()));
+        assert_eq!(decide(&uhd, 60 * mb, &s(|x| x.above = 1440)), Decision::Encode(Mode::Sdr));
+        // Shrinking to 720p makes small 1080p videos worth doing.
+        assert_eq!(decide(&fhd_small, 9 * mb, &s(|x| x.target = 720)), Decision::Encode(Mode::Sdr));
+        // HDR choices.
+        assert_eq!(decide(&hdr, 60 * mb, &s(|x| x.hdr = HdrMode::Normal)), Decision::Encode(Mode::ToSdr));
+        assert_eq!(decide(&hdr, 60 * mb, &s(|x| x.hdr = HdrMode::Skip)), Decision::Keep("HDR video".into()));
+        // Slow motion on request.
+        assert_eq!(decide(&slow, 40 * mb, &s(|x| x.slow_motion = true)), Decision::Encode(Mode::Sdr));
+    }
+
+    #[test]
+    fn settings_from_the_phone_marker() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"enabled":true,"shrink":{"minSizeMb":50,"above":1080,"target":720,"hdr":"normal","slowMotion":true,"quality":"higher","minSavingPercent":30}}"#,
+        )
+        .unwrap();
+        let s = ShrinkSettings::from_json(&v);
+        assert_eq!(
+            s,
+            ShrinkSettings { min_size_mb: 50, above: 1080, target: 720, hdr: HdrMode::Normal, slow_motion: true, cq: 24, min_saving: 0.3 }
+        );
+        assert!(!s.key().is_empty());
+        // Older markers, odd values: defaults, and the defaults keep the old (empty) key.
+        let old: serde_json::Value = serde_json::from_str(r#"{"enabled":true,"shrink":{"target":999}}"#).unwrap();
+        assert_eq!(ShrinkSettings::from_json(&old), ShrinkSettings::default());
+        assert_eq!(ShrinkSettings::default().key(), "");
     }
 
     #[test]
@@ -957,7 +1133,7 @@ mod tests {
         let m = manifest_path(&t);
         let mut e = Entry {
             rel: "Camera/a.mp4".into(), src_size: 10, src_mtime: 5, src_sha256: "ab".into(), status: "failed".into(),
-            out_size: 0, out_sha256: String::new(), reason: "x".into(), at: 1,
+            out_size: 0, out_sha256: String::new(), reason: "x".into(), at: 1, key: String::new(),
         };
         append_manifest(&m, &e).unwrap();
         e.status = "shrunk".into();
@@ -971,17 +1147,21 @@ mod tests {
 
     #[test]
     fn ffmpeg_command_matches_the_tested_one() {
-        let a = ffmpeg_args(Path::new("in.mp4"), Path::new("out.mp4"), true, None).join(" ");
+        let a = ffmpeg_args(Path::new("in.mp4"), Path::new("out.mp4"), true, &Mode::Sdr, 1080, 28).join(" ");
         assert!(a.contains("-hwaccel cuda -i in.mp4"));
         assert!(a.contains("-c:v hevc_nvenc -preset p5 -rc vbr -cq 28 -b:v 0 -maxrate 12M -bufsize 24M"));
+        assert!(a.contains("min(1080,iw)"));
         assert!(a.contains("-c:a copy -map_metadata 0 -movflags +faststart"));
         assert!(!a.contains("use_metadata_tags")); // writes the date twice
         assert!(a.ends_with("out.mp4"));
-        assert!(!ffmpeg_args(Path::new("i"), Path::new("o"), false, None).join(" ").contains("hwaccel"));
+        assert!(!ffmpeg_args(Path::new("i"), Path::new("o"), false, &Mode::Sdr, 1080, 28).join(" ").contains("hwaccel"));
         assert!(!a.contains("p010le"));
-        let h = ffmpeg_args(Path::new("i"), Path::new("o"), true, Some(HLG)).join(" ");
+        let h = ffmpeg_args(Path::new("i"), Path::new("o"), true, &Mode::Hdr(HLG.into()), 1080, 28).join(" ");
         assert!(h.contains(",setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc"));
         assert!(h.contains("-pix_fmt p010le -profile:v main10"));
+        let n = ffmpeg_args(Path::new("i"), Path::new("o"), true, &Mode::ToSdr, 720, 24).join(" ");
+        assert!(n.contains("min(720,iw)") && n.contains("tonemap=tonemap=hable") && n.contains("-cq 24"));
+        assert!(!n.contains("p010le"));
     }
 }
 
@@ -1413,7 +1593,7 @@ pub fn cli(args: &[String], console: bool) -> i32 {
             let res = {
                 let mut ctx = Ctx {
                     cfg: &cfg, src: l.src.clone(), out: l.copies.clone(), state: l.state.clone(), status: l.status.clone(),
-                    log: &mut log, stop: &stop, live: Some(&live),
+                    settings: ShrinkSettings::for_folder(&l.src), log: &mut log, stop: &stop, live: Some(&live),
                 };
                 run_once(&mut ctx, dry)
             };

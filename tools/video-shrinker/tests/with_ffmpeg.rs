@@ -88,12 +88,12 @@ fn full_pass_on_generated_videos() {
     let stop = || false;
 
     // Dry run writes nothing.
-    let dry = run_once(&mut Ctx { cfg: &cfg, src: s.clone(), out: o.clone(), log: &mut log, stop: &stop, state: state_dir.clone(), status: lay.status.clone(), live: None }, true).unwrap();
+    let dry = run_once(&mut Ctx { cfg: &cfg, src: s.clone(), out: o.clone(), log: &mut log, stop: &stop, state: state_dir.clone(), status: lay.status.clone(), settings: ShrinkSettings::default(), live: None }, true).unwrap();
     assert_eq!(dry.to_do.len(), 7);
     assert!(!manifest_path(&state_dir).exists());
 
     let live = live::Live::default();
-    let sum = run_once(&mut Ctx { cfg: &cfg, src: s.clone(), out: o.clone(), log: &mut log, stop: &stop, state: state_dir.clone(), status: lay.status.clone(), live: Some(&live) }, false).unwrap();
+    let sum = run_once(&mut Ctx { cfg: &cfg, src: s.clone(), out: o.clone(), log: &mut log, stop: &stop, state: state_dir.clone(), status: lay.status.clone(), settings: ShrinkSettings::default(), live: Some(&live) }, false).unwrap();
     assert_eq!((sum.shrunk, sum.kept, sum.failed), (4, 3, 0));
     // Live status after the pass: totals match the manifest, nothing in progress.
     let st = live.snapshot();
@@ -111,7 +111,7 @@ fn full_pass_on_generated_videos() {
     assert_eq!(m["Camera/hdr-pq.mp4"].status, "shrunk");
     assert_eq!(m["Camera/wide-untagged.mp4"].reason, "BT.2020 colours without an HDR tag");
     assert_eq!(m["Camera/slowmo.mp4"].reason, "slow-motion video");
-    assert_eq!(m["Camera/small.mp4"].reason, "already 1080p HEVC");
+    assert_eq!(m["Camera/small.mp4"].reason, "already small");
     assert!(!m.contains_key("Camera/.temp-arriving.mp4"));
     assert_eq!(m["Camera/4k.mp4"].src_sha256, sha256_file(&cam.join("4k.mp4")).unwrap());
 
@@ -148,8 +148,18 @@ fn full_pass_on_generated_videos() {
     assert_eq!(outs.len(), 4, "{outs:?}");
 
     // Second pass: nothing to do.
-    let again = run_once(&mut Ctx { cfg: &cfg, src: s.clone(), out: o.clone(), log: &mut log, stop: &stop, state: state_dir.clone(), status: lay.status.clone(), live: None }, false).unwrap();
+    let again = run_once(&mut Ctx { cfg: &cfg, src: s.clone(), out: o.clone(), log: &mut log, stop: &stop, state: state_dir.clone(), status: lay.status.clone(), settings: ShrinkSettings::default(), live: None }, false).unwrap();
     assert_eq!((again.shrunk, again.kept, again.failed), (0, 0, 0));
+
+    // The phone changes the settings: copies are remade to match (HDR becomes normal, 720p).
+    let new = ShrinkSettings { target: 720, hdr: HdrMode::Normal, ..ShrinkSettings::default() };
+    let redo = run_once(&mut Ctx { cfg: &cfg, src: s.clone(), out: o.clone(), log: &mut log, stop: &stop, state: state_dir.clone(), status: lay.status.clone(), settings: new.clone(), live: None }, false).unwrap();
+    assert!(redo.shrunk >= 4, "{redo:?}");
+    let q = probe(&cfg, &o.join("Camera").join("hdr.mp4")).unwrap();
+    assert_eq!((q.width.min(q.height), q.pix_fmt.as_str()), (720, "yuv420p"));
+    assert!(q.transfer != HLG && q.transfer != PQ, "{}", q.transfer);
+    assert_eq!(load_manifest(&manifest_path(&state_dir))["Camera/hdr.mp4"].key, new.key());
+    assert_eq!(snapshot_originals(&s), before); // still untouched
 
     // A second copy of the program can't run on the same folder.
     let l = lock(&state_dir).unwrap();

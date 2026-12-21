@@ -548,6 +548,52 @@ private fun PhotoBackupSettings() {
     )
 }
 
+/** "What to shrink", on the Settings tab. Each change is sent to the PC, which remakes copies to match. */
+@Composable
+private fun ShrinkSettingsSection() {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val settings by SettingsStore.settings.collectAsState()
+    val ps = settings.photos
+    fun change(f: (PhotoSettings) -> PhotoSettings) {
+        SettingsStore.update { it.copy(photos = f(it.photos)) }
+        val p = SettingsStore.settings.value.photos
+        val pc = SettingsStore.settings.value.pc
+        if (!p.configured || !pc.isSet) return
+        // Tell the PC now; it also hears at the next backup if it can't be reached.
+        scope.launch(Dispatchers.IO) {
+            try {
+                Smb(p.target(pc)).use { smb -> smb.connect(); putMarker(smb, markerJson(p), System.currentTimeMillis()) }
+                if (p.auto && p.shrinkVideos) Smb(pc.asPair()).use { root -> root.connect(); requestShrink(root, p.pcFolder, System.currentTimeMillis()) }
+            } catch (_: Exception) {
+            }
+        }
+    }
+    val sizes = listOf(0, 20, 50, 100, 200)
+    val above = listOf(0, 720, 1080, 1440)
+    val targets = listOf(720, 1080, 1440)
+    val hdr = listOf("keep" to "Keep HDR", "normal" to "Convert to normal", "skip" to "Don't shrink")
+    val quality = listOf("smaller" to "Smaller files", "balanced" to "Balanced", "higher" to "Higher quality")
+    val savings = listOf(10, 20, 30)
+
+    Section("Shrink videos")
+    Picker("Only videos bigger than", if (ps.minSizeMb == 0) "Any size" else "${ps.minSizeMb} MB",
+        sizes.map { if (it == 0) "Any size" else "$it MB" }) { i -> change { it.copy(minSizeMb = sizes[i]) } }
+    Picker("Only videos above", if (ps.aboveP == 0) "Any resolution" else "${ps.aboveP}p",
+        above.map { if (it == 0) "Any resolution" else "${it}p" }) { i -> change { it.copy(aboveP = above[i]) } }
+    Picker("Shrink to", "${ps.targetP}p", targets.map { "${it}p" }) { i -> change { it.copy(targetP = targets[i]) } }
+    Picker("HDR videos", hdr.firstOrNull { it.first == ps.hdrMode }?.second ?: "Keep HDR", hdr.map { it.second }) { i ->
+        change { it.copy(hdrMode = hdr[i].first) }
+    }
+    Toggle("Shrink slow-motion videos", null, ps.shrinkSlowMo) { v -> change { it.copy(shrinkSlowMo = v) } }
+    Picker("Quality", quality.firstOrNull { it.first == ps.quality }?.second ?: "Balanced", quality.map { it.second }) { i ->
+        change { it.copy(quality = quality[i].first) }
+    }
+    Picker("Keep a copy only if it saves at least", "${ps.minSavingPercent}%", savings.map { "$it%" }) { i ->
+        change { it.copy(minSavingPercent = savings[i]) }
+    }
+}
+
 /** "Phone folder   DCIM   Change" */
 @Composable
 private fun FolderLine(label: String, value: String, enabled: Boolean = true, onChange: () -> Unit) {
@@ -621,6 +667,7 @@ private fun SettingsScreen(onAllLogs: () -> Unit) {
             }
 
             PhotoBackupSettings()
+            ShrinkSettingsSection()
 
             Section("Speed limit")
             Picker("Upload (to PC)", speedLimitLabel(settings.uploadLimitKb), SPEED_LIMITS_KB.map(::speedLimitLabel)) { i ->

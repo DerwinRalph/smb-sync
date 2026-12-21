@@ -255,6 +255,17 @@ class PhotoBackupTest {
     }
 
     @Test
+    fun marker_rewrittenWhenShrinkSettingsChange() {
+        val a = """{"enabled": true, "shrink": {"target": 1080, "hdr": "keep"}, "updated": 1}"""
+        val sameButNewer = """{"enabled": true, "shrink": {"target": 1080,  "hdr": "keep"}, "updated": 2}"""
+        val b = """{"enabled": true, "shrink": {"target": 720, "hdr": "keep"}, "updated": 3}"""
+        assertTrue(putMarker(pc, a, 1))
+        assertFalse(putMarker(pc, sameButNewer, 2)) // only the time differs
+        assertTrue(putMarker(pc, b, 3))
+        assertEquals(b, File(pcDir, ".smbsync/backup.json").readText())
+    }
+
+    @Test
     fun appFolderOnPc_isNotTreatedAsPhotos() {
         write(pcDir, ".smbsync/1080p/Camera/VID.mp4", "copy made by the PC")
         write(phone, "Camera/VID.mp4", "original")

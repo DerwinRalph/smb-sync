@@ -29,6 +29,11 @@ const val SHRINKER_MANIFEST = "$APP_DIR/shrinker/manifest.jsonl"
 private fun flag(text: String, key: String) =
     Regex(""""$key"\s*:\s*(true|false)""").find(text)?.groupValues?.get(1) != "false"
 
+private val SHRINK_PART = Regex(""""shrink"\s*:\s*\{[^}]*\}""")
+
+/** The "shrink" settings object in a marker's text, with spaces removed ("" if there is none). */
+fun shrinkPart(text: String): String = SHRINK_PART.find(text)?.value?.replace(Regex("\\s"), "") ?: ""
+
 /** Whether the PC should make video copies for this backup, from a marker's text (missing = yes). */
 fun markerEnabled(text: String): Boolean = flag(text, "enabled") && flag(text, "shrinkVideos")
 
@@ -39,6 +44,7 @@ fun markerJson(ps: PhotoSettings): String = """{
   "version": 1,
   "enabled": ${ps.auto},
   "shrinkVideos": ${ps.shrinkVideos},
+  "shrink": {"minSizeMb": ${ps.minSizeMb}, "above": ${ps.aboveP}, "target": ${ps.targetP}, "hdr": "${ps.hdrMode}", "slowMotion": ${ps.shrinkSlowMo}, "quality": "${ps.quality}", "minSavingPercent": ${ps.minSavingPercent}},
   "phone": "${(android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL).replace("\"", "")}",
   "phoneFolder": "${ps.phoneFolder.replace("\\", "/").replace("\"", "")}",
   "updated": ${System.currentTimeMillis()}
@@ -53,11 +59,12 @@ fun putMarker(pc: Remote, text: String, now: Long, stopped: () -> Boolean = { fa
     val have = try {
         val buf = java.io.ByteArrayOutputStream()
         pc.download(MARKER, buf, {}, stopped)
-        markerEnabled(buf.toString(Charsets.UTF_8.name()))
+        buf.toString(Charsets.UTF_8.name())
     } catch (_: Exception) {
         null
     }
-    if (have == markerEnabled(text)) return false
+    // Rewritten only when the switches or the shrink settings changed.
+    if (have != null && markerEnabled(have) == markerEnabled(text) && shrinkPart(have) == shrinkPart(text)) return false
     pc.mkdirs(APP_DIR)
     pc.upload(MARKER, text.toByteArray().inputStream(), now, {}, stopped)
     return true
