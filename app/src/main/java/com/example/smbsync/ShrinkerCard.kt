@@ -33,6 +33,20 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 
+/** One video the PC has finished with. */
+data class DoneVideo(val file: String, val result: String, val from: Long, val to: Long, val reason: String) {
+    /** The PC's reason in two or three words. */
+    val why: String
+        get() = when {
+            reason.startsWith("slow-motion") -> "slow motion"
+            reason.startsWith("already") -> "already small"
+            reason.startsWith("BT.2020") -> "unknown colours"
+            reason.contains("would only save") -> "wouldn't save much"
+            result == "failed" -> "failed"
+            else -> reason
+        }
+}
+
 /** What the PC video shrinker reports in `.shrinker/status.json` (see tools/video-shrinker/src/live.rs). */
 data class ShrinkerStatus(
     val updated: Long,
@@ -52,6 +66,7 @@ data class ShrinkerStatus(
     val originalBytes: Long,
     val copyBytes: Long,
     val recent: List<String>,
+    val done: List<DoneVideo>,
     val cpu: Double,
     val ramUsed: Long,
     val ramTotal: Long,
@@ -72,13 +87,18 @@ data class ShrinkerStatus(
             fun JSONObject.dOrNull(k: String) = if (isNull(k) || !has(k)) null else optDouble(k)
             fun JSONObject.lOrNull(k: String) = if (isNull(k) || !has(k)) null else optLong(k)
             val recent = o.optJSONArray("recent")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
+            val done = o.optJSONArray("done")?.let { a ->
+                (0 until a.length()).map { a.getJSONObject(it) }.map {
+                    DoneVideo(it.optString("file"), it.optString("result"), it.optLong("from"), it.optLong("to"), it.optString("reason"))
+                }
+            } ?: emptyList()
             return ShrinkerStatus(
                 updated = o.optLong("updated"), state = o.optString("state"), file = o.optString("file"),
                 fileSize = o.optLong("file_size"), hdr = o.optBoolean("hdr"), progress = o.optDouble("progress", 0.0),
                 speed = o.optDouble("speed", 0.0), etaSecs = o.optLong("eta_secs"), queue = o.optInt("queue"),
                 passTotal = o.optInt("pass_total"), nextScan = o.optLong("next_scan"),
                 shrunk = t.optInt("shrunk"), kept = t.optInt("kept"), failed = t.optInt("failed"),
-                originalBytes = t.optLong("original_bytes"), copyBytes = t.optLong("copy_bytes"), recent = recent,
+                originalBytes = t.optLong("original_bytes"), copyBytes = t.optLong("copy_bytes"), recent = recent, done = done,
                 cpu = pc.optDouble("cpu", 0.0), ramUsed = pc.optLong("ram_used"), ramTotal = pc.optLong("ram_total"),
                 gpu = pc.dOrNull("gpu"), gpuEncoder = pc.dOrNull("gpu_encoder"),
                 gpuMemUsed = pc.lOrNull("gpu_mem_used"), gpuMemTotal = pc.lOrNull("gpu_mem_total"),
@@ -217,19 +237,28 @@ fun ShrinkerPanel(backup: SyncPair) {
                     if (s.gpuMemTotal != null && s.gpuMemUsed != null && s.gpuMemTotal > 0) {
                         Meter("VRAM", s.gpuMemUsed.toDouble() / s.gpuMemTotal, "${fmtGb(s.gpuMemUsed)} of ${fmtGb(s.gpuMemTotal)}")
                     }
-                    if (s.diskTotal > 0) {
-                        Meter("Disk", 1 - s.diskFree.toDouble() / s.diskTotal, "${fmtBytes(s.diskFree)} free of ${fmtBytes(s.diskTotal)}")
-                        Text(
-                            "Disk activity: read ${fmtBytes(s.diskRead)}/s · write ${fmtBytes(s.diskWrite)}/s",
-                            style = small, color = cs.onSurfaceVariant,
-                        )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Disk", Modifier.width(44.dp), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
+                        Text("read ${fmtBytes(s.diskRead)}/s · write ${fmtBytes(s.diskWrite)}/s", style = small)
                     }
                 }
             }
-            if (details && s.recent.isNotEmpty()) {
-                Spacer(Modifier.height(8.dp))
-                s.recent.takeLast(3).forEach {
-                    Text(it, style = small, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+            if (s.done.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                Text("Recent", style = MaterialTheme.typography.labelLarge, color = cs.onSurfaceVariant)
+                s.done.take(if (details) 8 else 4).forEach { d ->
+                    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            d.file.substringAfterLast('/'), Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        when (d.result) {
+                            "shrunk" -> Text("${fmtBytes(d.from)} → ${fmtBytes(d.to)}", style = small, color = Color(0xFF2E7D32))
+                            "failed" -> Text("failed", style = small, color = cs.error)
+                            else -> Text("skipped · ${d.why}", style = small, color = cs.onSurfaceVariant)
+                        }
+                    }
                 }
             }
             if (error != null) {

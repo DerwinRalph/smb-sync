@@ -39,6 +39,19 @@ pub struct Totals {
     pub copy_bytes: u64,
 }
 
+/// One finished video, for the phone's "Recent" list.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Done {
+    pub file: String,
+    /// "shrunk", "keep" or "failed".
+    pub result: String,
+    pub from: u64,
+    pub to: u64,
+    /// Why it was kept or failed, in a few words.
+    pub reason: String,
+    pub at: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Status {
     pub version: u32,
@@ -64,6 +77,8 @@ pub struct Status {
     pub totals: Totals,
     /// The last few log lines, newest last.
     pub recent: Vec<String>,
+    /// The last few finished videos in this folder, newest first.
+    pub done: Vec<Done>,
     pub pc: PcStats,
 }
 
@@ -72,6 +87,7 @@ pub struct Status {
 pub struct Target {
     pub status: PathBuf,
     pub totals: Totals,
+    pub done: Vec<Done>,
 }
 
 /// Shared between the worker and the thread that writes the files.
@@ -98,6 +114,14 @@ impl Live {
     pub fn set_current(&self, status: Option<&Path>) {
         *self.current.lock().unwrap() = status.map(|p| p.to_path_buf());
     }
+    /// Adds a finished video to its folder's Recent list (kept to the last 8).
+    pub fn finished(&self, status: &Path, d: Done) {
+        if let Some(t) = self.targets.lock().unwrap().iter_mut().find(|t| t.status == status) {
+            t.done.insert(0, d);
+            t.done.truncate(8);
+        }
+    }
+
     pub fn set_totals(&self, status: &Path, totals: Totals) {
         if let Some(t) = self.targets.lock().unwrap().iter_mut().find(|t| t.status == status) {
             t.totals = totals.clone();
@@ -117,6 +141,7 @@ impl Live {
             .map(|t| {
                 let mut s = snap.clone();
                 s.totals = t.totals.clone();
+                s.done = t.done.clone();
                 if cur.as_deref() != Some(t.status.as_path()) && s.state != "idle" && s.state != "starting" {
                     s.state = "idle".into();
                     s.file.clear();
@@ -299,7 +324,11 @@ mod tests {
     fn each_folder_gets_its_own_totals_and_only_the_busy_one_sees_progress() {
         let l = Live::default();
         let (a, b) = (PathBuf::from("A/status.json"), PathBuf::from("B/status.json"));
-        l.set_targets(vec![Target { status: a.clone(), totals: Totals::default() }, Target { status: b.clone(), totals: Totals::default() }]);
+        l.set_targets(vec![
+            Target { status: a.clone(), totals: Totals::default(), done: vec![] },
+            Target { status: b.clone(), totals: Totals::default(), done: vec![] },
+        ]);
+        l.finished(&b, Done { file: "Camera/y.mp4".into(), result: "shrunk".into(), from: 10, to: 2, ..Default::default() });
         l.set_totals(&b, Totals { shrunk: 7, ..Default::default() });
         l.set_current(Some(&a));
         l.update(|s| {
@@ -310,6 +339,7 @@ mod tests {
         let f = l.files();
         assert_eq!((f[0].1.state.as_str(), f[0].1.file.as_str(), f[0].1.totals.shrunk), ("encoding", "Camera/x.mp4", 0));
         assert_eq!((f[1].1.state.as_str(), f[1].1.file.as_str(), f[1].1.totals.shrunk), ("idle", "", 7));
+        assert_eq!((f[0].1.done.len(), f[1].1.done[0].file.as_str()), (0, "Camera/y.mp4"));
     }
 
     #[test]

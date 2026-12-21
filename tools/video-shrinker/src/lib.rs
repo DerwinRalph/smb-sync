@@ -524,6 +524,12 @@ pub fn run_once(ctx: &mut Ctx, dry_run: bool) -> Result<Summary, String> {
                 }
                 append_manifest(&mpath, &e).map_err(|err| format!("can't write manifest: {err}"))?;
                 ctx.set_totals(totals(&load_manifest(&mpath)));
+                if let Some(l) = ctx.live {
+                    l.finished(&ctx.status, live::Done {
+                        file: e.rel.clone(), result: e.status.clone(), from: e.src_size, to: e.out_size,
+                        reason: e.reason.clone(), at: e.at,
+                    });
+                }
             }
             None => sum.waiting += 1,
         }
@@ -1210,7 +1216,16 @@ pub fn cli(args: &[String], console: bool) -> i32 {
         live.set_targets(
             folders
                 .iter()
-                .map(|l| live::Target { status: l.status.clone(), totals: totals(&load_manifest(&manifest_path(&l.state))) })
+                .map(|l| {
+                    let m = load_manifest(&manifest_path(&l.state));
+                    // Seed "Recent" with the latest finished videos, so it isn't empty after a restart.
+                    let mut done: Vec<_> = m.values().cloned().collect();
+                    done.sort_by_key(|e| std::cmp::Reverse(e.at));
+                    let done = done.into_iter().take(8).map(|e| live::Done {
+                        file: e.rel, result: e.status, from: e.src_size, to: e.out_size, reason: e.reason, at: e.at,
+                    }).collect();
+                    live::Target { status: l.status.clone(), totals: totals(&m), done }
+                })
                 .collect(),
         );
         if !dry && !writer_started {
