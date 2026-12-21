@@ -97,7 +97,7 @@ fun parseShrunk(manifest: String): List<ShrunkVideo> {
  * Shows the video the PC is shrinking right now; otherwise a one-line total of what it has shrunk, with the
  * files listed on request. [backup] is the photo backup's PC
  * folder, where the shrinker keeps its status. Reads only while [active] (Photos tab on screen, app open):
- * every 2 s while shrinking, otherwise every 30 s to notice when it starts.
+ * every 2 s while shrinking, otherwise every 3 s so even a short pass is seen.
  */
 @Composable
 fun ShrinkerPanel(backup: SyncPair, active: Boolean) {
@@ -124,7 +124,8 @@ fun ShrinkerPanel(backup: SyncPair, active: Boolean) {
                     null
                 }
                 now = System.currentTimeMillis()
-                delay(if (status?.working == true) 2000 else 30_000)
+                // Passes can be short (seconds), so check often while the tab is on screen; it's a tiny file.
+                delay(if (status?.working == true) 2000 else 3000)
             }
         } finally {
             withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { smb?.close() }
