@@ -19,3 +19,6 @@ local.properties
 *.zip
 *.apk
 /stats-screen.png
+
+# Rust build output (tools/video-shrinker)
+target/

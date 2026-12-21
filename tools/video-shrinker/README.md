@@ -1,0 +1,64 @@
+# Video shrinker (photo backup step 3)
+
+Watches the photo backup folder on the PC and makes **1080p HEVC copies** of videos in a **separate**
+folder, using the NVIDIA GPU (`hevc_nvenc`). The originals are only ever read. Step 4 lets the phone swap
+its big videos for these copies; the originals stay on the PC.
+
+## What it does with each video
+
+| Video | Result |
+|---|---|
+| 4K, 1440p, or 1080p at a high bitrate | 1080p HEVC copy (kept only if it is at least 20 % smaller) |
+| HDR (HLG / PQ / BT.2020 colours) | left as it is |
+| Slow motion (captured above 60 fps) | left as it is |
+| Already 1080p HEVC at 12 Mbit/s or less | left as it is |
+| Names starting with a dot (Samsung `.temp-…`, `.trashed-…`) | ignored |
+| Changed in the last 2 minutes (still arriving) | waits for the next pass |
+
+Copies keep the original's date, recording time, GPS and audio. Each copy is checked (HEVC, same length,
+at most 1080p) before it gets its real name.
+
+`output\.shrinker\manifest.jsonl` has one line per video: the original's size, time and **SHA-256**, the
+result, and the copy's size and SHA-256. The phone uses it to prove its file is the same original before
+swapping. `output\.shrinker\shrinker.log` is the activity log.
+
+## Safety
+
+- Refuses to start if the output folder is inside the source folder, or the other way round.
+- Never writes, renames or deletes anything in the source folder. It can only delete its own half-made
+  files inside the output folder.
+- Only one copy runs per output folder (lock file).
+- ffmpeg runs at below-normal priority, one video at a time.
+
+## Build and run
+
+```powershell
+cargo build --release
+```
+
+Make `shrinker.ini` next to the program (or pass `--config FILE`):
+
+```ini
+source = D:\Photos and Videos\Backup
+output = D:\Photos and Videos\Backup 1080p
+interval_minutes = 10
+min_age_minutes = 2
+min_saving_percent = 20
+```
+
+```powershell
+.\target\release\shrinker.exe --dry-run   # list what it would do, write nothing
+.\target\release\shrinker.exe --once      # one pass, then exit
+.\target\release\shrinker.exe             # keep watching
+```
+
+`shrinker-bg.exe` is the same program with no console window, for starting with Windows; it writes only
+to the log (or `shrinker-error.txt` next to the program if it can't start).
+
+## Tests
+
+```powershell
+cargo test --release
+```
+
+The end-to-end test generates its own videos with ffmpeg in a temp folder (needs an NVIDIA GPU).
