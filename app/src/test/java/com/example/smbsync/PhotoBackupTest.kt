@@ -183,6 +183,15 @@ class PhotoBackupTest {
     }
 
     @Test
+    fun justTakenPhoto_isWaitedForInTheSameRun() {
+        write(phone, "Camera/IMG_new.jpg", "fresh", clock - 2_000)
+        var slept = 0L
+        val r = PhotoBackup(phone, pc, state, now = { clock }, waitForNew = true, sleep = { slept += it; clock += it }).run()
+        assertEquals(1, r.sent)
+        assertTrue(slept in 13_000..16_000)
+    }
+
+    @Test
     fun preview_changesNothing() {
         write(phone, "Camera/IMG_1.jpg", "photo1")
         write(phone, "Camera/IMG_2.jpg", "photo2")

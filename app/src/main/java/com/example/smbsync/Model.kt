@@ -285,6 +285,8 @@ data class PhotoSettings(
     val deletedKeepDays: Int = 30,
     /** Deletions held back because they were many at once; the user confirms them in Settings. */
     val heldDeletes: Int = 0,
+    /** When the last run that swapped videos started: its swaps are the "last backup" summary. */
+    val lastSwapRun: Long = 0,
 ) {
     /** The PC side of a photo backup, shaped like a folder pair so [Smb] can use it. */
     fun target(pc: SavedPc) = pc.asPair().copy(remotePath = pcFolder)
@@ -352,7 +354,7 @@ object SettingsStore {
                             quality = j.optString("quality", "balanced"), minSavingPercent = j.optInt("minSavingPercent", 20),
                             freeSpace = j.optBoolean("freeSpace", false), swapAfterDays = j.optInt("swapAfterDays", 30),
                             syncDeletes = j.optBoolean("syncDeletes", false), deletedKeepDays = j.optInt("deletedKeepDays", 30),
-                            heldDeletes = j.optInt("heldDeletes", 0),
+                            heldDeletes = j.optInt("heldDeletes", 0), lastSwapRun = j.optLong("lastSwapRun", 0),
                             trashHours = j.optInt("trashHours", 2), shrinkPaused = j.optBoolean("shrinkPaused", false),
                         )
                     } ?: PhotoSettings(),
@@ -382,7 +384,7 @@ object SettingsStore {
                 put("minSizeMb", p.minSizeMb); put("aboveP", p.aboveP); put("targetP", p.targetP); put("hdrMode", p.hdrMode)
                 put("shrinkSlowMo", p.shrinkSlowMo); put("quality", p.quality); put("minSavingPercent", p.minSavingPercent)
                 put("freeSpace", p.freeSpace); put("swapAfterDays", p.swapAfterDays); put("syncDeletes", p.syncDeletes)
-                put("deletedKeepDays", p.deletedKeepDays); put("heldDeletes", p.heldDeletes); put("trashHours", p.trashHours)
+                put("deletedKeepDays", p.deletedKeepDays); put("heldDeletes", p.heldDeletes); put("lastSwapRun", p.lastSwapRun); put("trashHours", p.trashHours)
                 put("shrinkPaused", p.shrinkPaused)
             })
         }

@@ -182,7 +182,13 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             } catch (_: Exception) {
                 // Not allowed from the background on newer Android; the sync still runs.
             }
-            withContext(Dispatchers.IO) { if (pair == null) runPhotos(manual, foreground) else runSync(pair, manual, foreground) }
+            withContext(Dispatchers.IO) {
+                try {
+                    if (pair == null) runPhotos(manual, foreground) else runSync(pair, manual, foreground)
+                } finally {
+                    flushScan() // so Gallery shows what changed (swapped videos, deletes, downloads)
+                }
+            }
         } finally {
             active.remove(id)
             SyncStatus.clear(id)
@@ -309,7 +315,11 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                     }
                 }, { isStopped }, marker = markerJson(ps), swapped = { rel, size, mtime ->
                     swaps[rel]?.let { it.copySize == size && it.copyMtime == mtime } ?: false
-                }).run()
+                }, waitForNew = manual).run()
+                if (backup.sent > 0 && ps.shrinkVideos) try {
+                    putArrived(smb, backup.files, System.currentTimeMillis())
+                } catch (_: Exception) {
+                }
                 // Free up space: swap old videos for the PC's small copies (only after the user confirmed it).
                 val cur = SettingsStore.settings.value.photos
                 if (cur.freeSpace && cur.shrinkVideos) {
@@ -318,6 +328,7 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                         askPcToShrink(settings, ps, logger)
                         waitForShrinker(smb, logger)
                     }
+                    val swapStart = System.currentTimeMillis()
                     swap = VideoSwap(
                         java.io.File(cur.phoneFolder), smb, ledger, swapTrash(), logger::add,
                         { p -> SyncStatus.set(PHOTOS_ID, p) }, { isStopped }, minAgeDays = cur.swapAfterDays,
@@ -325,6 +336,7 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                     ).run()
                     // Tell the PC which copies are on the phone now, so it can delete them.
                     if (swap!!.swapped > 0) {
+                        SettingsStore.update { it.copy(photos = it.photos.copy(lastSwapRun = swapStart)) }
                         val list = ledger.forPc().toByteArray()
                         smb.upload("$APP_DIR/swapped.tsv", list.inputStream(), System.currentTimeMillis(), {}, { false })
                     }

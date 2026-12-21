@@ -136,7 +136,6 @@ fun ShrinkerPanel(backup: SyncPair, active: Boolean, onStop: () -> Unit) {
     val small = MaterialTheme.typography.bodySmall
     // The PC rewrites the file every 2 s while working; an older one means it stopped.
     if (!s.working || now - s.updated > 30_000) {
-        if (s.shrunk > 0) ShrunkSummary(backup, s)
         return
     }
     val cs = MaterialTheme.colorScheme

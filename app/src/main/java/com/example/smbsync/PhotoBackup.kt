@@ -82,7 +82,11 @@ class BackupItem(val rel: String, val target: String, val size: Long, val mtime:
     val renamed: Boolean get() = target != rel
 }
 
-class BackupResult(val sent: Int, val bytes: Long, val alreadyThere: Int, val errors: List<String>) {
+class BackupResult(
+    val sent: Int, val bytes: Long, val alreadyThere: Int, val errors: List<String>,
+    /** What was copied this run: PC path and size. */
+    val files: List<Pair<String, Long>> = emptyList(),
+) {
     fun summary(): String {
         val parts = ArrayList<String>()
         if (sent > 0) parts += "$sent sent to PC"
@@ -111,6 +115,9 @@ class PhotoBackup(
     private val marker: String? = null,
     /** True for a phone file that is a small copy this phone swapped in: its original is already on the PC. */
     private val swapped: (rel: String, size: Long, mtime: Long) -> Boolean = { _, _, _ -> false },
+    /** Wait for files the camera saved moments ago instead of leaving them for the next run. */
+    private val waitForNew: Boolean = false,
+    private val sleep: (Long) -> Unit = { Thread.sleep(it) },
 ) {
     private class Done(val size: Long, val mtime: Long)
 
@@ -158,11 +165,22 @@ class PhotoBackup(
         loadState()
         alreadyThere = 0
         progress(Progress("Looking for new photos…"))
-        val cutoff = now() - minAgeMs
-        val todo = phoneFiles().filter { (rel, size, mtime) ->
+        fun isNew(rel: String, size: Long, mtime: Long): Boolean {
             val d = done[rel]
-            !(d != null && d.size == size && d.mtime == mtime) && mtime <= cutoff && !swapped(rel, size, mtime)
+            return !(d != null && d.size == size && d.mtime == mtime) && !swapped(rel, size, mtime)
         }
+        var files = phoneFiles()
+        if (waitForNew) {
+            val newest = files.filter { (r, s, m) -> isNew(r, s, m) }.maxOfOrNull { it.third } ?: 0L
+            val wait = newest + minAgeMs - now()
+            if (wait > 0) {
+                progress(Progress("Waiting for the camera to finish saving…"))
+                sleep(minOf(wait, minAgeMs) + 500)
+                files = phoneFiles()
+            }
+        }
+        val cutoff = now() - minAgeMs
+        val todo = files.filter { (rel, size, mtime) -> isNew(rel, size, mtime) && mtime <= cutoff }
         if (todo.isEmpty()) return emptyList()
 
         progress(Progress("Checking the PC…"))
@@ -242,6 +260,7 @@ class PhotoBackup(
         var moved = 0L
         var sent = 0
         var sentBytes = 0L
+        val sentFiles = ArrayList<Pair<String, Long>>()
         var sampleTime = System.currentTimeMillis()
         var sampleMoved = 0L
         var speed = 0L
@@ -273,6 +292,7 @@ class PhotoBackup(
                 remember(item.rel, item.size, item.mtime, item.target)
                 sent++
                 sentBytes += item.size
+                sentFiles += item.target to item.size
                 if (item.renamed) log(LogType.CONFLICT, "${item.rel} → ${item.target} (PC has a different file with that name)", item.size)
                 else log(LogType.UP, item.rel, item.size)
             } catch (e: Exception) {
@@ -284,6 +304,13 @@ class PhotoBackup(
             }
             moved += item.size
         }
-        return BackupResult(sent, sentBytes, alreadyThere, errors)
+        return BackupResult(sent, sentBytes, alreadyThere, errors, sentFiles)
     }
+}
+
+/** Tells the PC which files just arrived complete, so it can shrink them at once instead of waiting. */
+fun putArrived(pc: Remote, files: List<Pair<String, Long>>, now: Long) {
+    if (files.isEmpty()) return
+    pc.mkdirs(APP_DIR)
+    pc.upload("$APP_DIR/arrived.tsv", files.joinToString("") { "${it.first}\t${it.second}\n" }.byteInputStream(), now, {}, { false })
 }

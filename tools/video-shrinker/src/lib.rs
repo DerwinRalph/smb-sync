@@ -597,6 +597,7 @@ pub fn run_once(ctx: &mut Ctx, dry_run: bool) -> Result<Summary, String> {
     // Videos the phone has swapped for their copies: the copy is on the phone now, so it is removed here
     // and never made again (even if the settings change).
     let swapped = read_swapped(&ctx.src);
+    let arrived = read_arrived(&ctx.src);
     if !dry_run {
         for rel in &swapped {
             let copy = ctx.out.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -616,7 +617,9 @@ pub fn run_once(ctx: &mut Ctx, dry_run: bool) -> Result<Summary, String> {
                 continue; // already handled this exact version with these settings
             }
         }
-        if now.saturating_sub(f.mtime) < ctx.cfg.min_age_secs * 1000 {
+        // A video the phone says it finished copying (same size) needs no waiting; others might still be arriving.
+        let complete = arrived.get(&f.rel) == Some(&f.size);
+        if !complete && now.saturating_sub(f.mtime) < ctx.cfg.min_age_secs * 1000 {
             sum.waiting += 1;
             continue;
         }
@@ -932,6 +935,19 @@ pub fn lock(dir: &Path) -> Result<Lock, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_arrived_list() {
+        let t = std::env::temp_dir().join(format!("shrinktest-arrived-{}", std::process::id()));
+        fs::create_dir_all(t.join(APP_DIR)).unwrap();
+        fs::write(t.join(APP_DIR).join("arrived.tsv"), "Camera/a.mp4\t123\n../x.mp4\t5\nbad line\nCamera/b c.mp4\t9\n").unwrap();
+        let a = read_arrived(&t);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a.get("Camera/a.mp4"), Some(&123));
+        assert_eq!(a.get("Camera/b c.mp4"), Some(&9));
+        assert!(read_arrived(&t.join("none")).is_empty());
+        fs::remove_dir_all(&t).unwrap();
+    }
 
     #[test]
     fn config_defaults_and_errors() {
@@ -1796,6 +1812,25 @@ pub fn read_swapped(src: &Path) -> std::collections::HashSet<String> {
                 .filter_map(|l| l.split('\t').next())
                 .map(|r| r.trim().to_string())
                 .filter(|r| !r.is_empty() && !r.split('/').any(|p| p == ".."))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Files the phone has just finished copying in, from `<backup>\.smbsync\arrived.tsv`
+/// ("rel<TAB>size" lines, written by the phone after each backup).
+pub fn read_arrived(src: &Path) -> std::collections::HashMap<String, u64> {
+    fs::read_to_string(src.join(APP_DIR).join("arrived.tsv"))
+        .map(|t| {
+            t.lines()
+                .filter_map(|l| {
+                    let (r, n) = l.split_once('\t')?;
+                    let r = r.trim();
+                    if r.is_empty() || r.split('/').any(|p| p == "..") {
+                        return None;
+                    }
+                    Some((r.to_string(), n.trim().parse().ok()?))
+                })
                 .collect()
         })
         .unwrap_or_default()

@@ -501,8 +501,8 @@ private fun FreeUpSpace(ps: PhotoSettings, target: SyncPair, ask: Boolean, onAsk
     val scope = rememberCoroutineScope()
     var plan by remember { mutableStateOf<Result<List<SwapItem>>?>(null) }
     var refresh by remember { mutableStateOf(0) }
-    val swaps = remember(refresh, ps.freeSpace) { PairStore.swapLedger().all().values }
-    val trashBytes = remember(refresh, ps.freeSpace) { swapTrash().size() }
+    val swaps = remember(refresh, ps.freeSpace, ps.lastSwapRun) { PairStore.swapLedger().all().values }
+    val trashBytes = remember(refresh, ps.freeSpace, ps.lastSwapRun) { swapTrash().size() }
     val small = MaterialTheme.typography.bodySmall
     val dim = MaterialTheme.colorScheme.onSurfaceVariant
     LaunchedEffect(ask) {
@@ -538,10 +538,24 @@ private fun FreeUpSpace(ps: PhotoSettings, target: SyncPair, ask: Boolean, onAsk
             }) { Text("Review") }
         }
     }
-    if (ps.shrinkVideos && ps.freeSpace && swaps.isNotEmpty()) {
+    // Only the last backup's videos, so new ones are easy to spot.
+    val last = swaps.filter { ps.lastSwapRun > 0 && it.at >= ps.lastSwapRun }.sortedBy { it.rel }
+    if (ps.shrinkVideos && ps.freeSpace && last.isNotEmpty()) {
+        var open by remember { mutableStateOf(false) }
         Spacer(Modifier.height(6.dp))
-        val freed = swaps.sumOf { it.origSize - it.copySize }
-        Text("${swaps.size} video${if (swaps.size == 1) "" else "s"} made smaller · ${fmtBytes(freed)} freed", style = MaterialTheme.typography.bodyMedium)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "Last backup: ${last.size} video${if (last.size == 1) "" else "s"} shrunk · ${fmtBytes(last.sumOf { it.origSize - it.copySize })} freed",
+                Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
+            )
+            TextButton(onClick = { open = !open }) { Text(if (open) "Hide" else "Show files") }
+        }
+        if (open) last.forEach { v ->
+            Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+                Text(v.rel.substringAfterLast('/'), Modifier.weight(1f), style = small, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                Text("${fmtBytes(v.origSize)} → ${fmtBytes(v.copySize)}", style = small, color = dim)
+            }
+        }
     }
     if (trashBytes > 0) Row(verticalAlignment = Alignment.CenterVertically) {
         Text(
