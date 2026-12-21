@@ -90,15 +90,18 @@ data class ShrinkerStatus(
 }
 
 /**
- * Live card for the PC video shrinker. While on screen it re-reads the status file every 2 s (5 s when the
- * shrinker is idle) over one SMB connection, reconnecting if the connection drops.
+ * Live card for the PC video shrinker. [backup] is the photo backup's PC folder; the shrinker writes its
+ * status into `.smbsync/status.json` there, so nothing has to be set up on the phone. While on screen it
+ * re-reads the file every 2 s (5 s when idle) over one SMB connection, reconnecting if it drops.
  */
 @Composable
-fun ShrinkerCard(pc: SavedPc, share: String, folder: String) {
+fun ShrinkerPanel(backup: SyncPair) {
     var status by remember { mutableStateOf<ShrinkerStatus?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(pc, share, folder) {
+    var missing by remember { mutableStateOf(false) }
+    var details by remember { mutableStateOf(false) }
+    LaunchedEffect(backup.host, backup.share, backup.remotePath, backup.username, backup.password) {
         status = null
         error = null
         var smb: Smb? = null
@@ -106,20 +109,21 @@ fun ShrinkerCard(pc: SavedPc, share: String, folder: String) {
             while (true) {
                 try {
                     val text = withContext(Dispatchers.IO) {
-                        val s = smb ?: Smb(pc.asPair().copy(share = share, remotePath = folder)).also { smb = it }
+                        val s = smb ?: Smb(backup).also { smb = it }
                         if (!s.isConnected) s.connect()
                         val buf = ByteArrayOutputStream()
-                        s.download(".shrinker/status.json", buf, {}, { false })
+                        s.download(SHRINKER_STATUS, buf, {}, { false })
                         buf.toString(Charsets.UTF_8.name())
                     }
                     status = ShrinkerStatus.parse(text)
                     error = null
+                    missing = false
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    error = friendlyError(e).let {
-                        if (it == "Folder not found on the PC") "No status file yet – is the shrinker set up to write to this folder?" else it
-                    }
+                    val msg = friendlyError(e)
+                    missing = msg == "Folder not found on the PC"
+                    error = msg
                     withContext(Dispatchers.IO) { smb?.close() }
                     smb = null
                 }
@@ -133,12 +137,13 @@ fun ShrinkerCard(pc: SavedPc, share: String, folder: String) {
 
     val cs = MaterialTheme.colorScheme
     val small = MaterialTheme.typography.bodySmall
-    Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp)) {
+    run {
+        Column {
             val s = status
             // The PC writes at least every 10 s; much older than that means the program isn't running.
             val stale = s != null && now - s.updated > 45_000
             val (label, color) = when {
+                s == null && missing -> "Not installed" to cs.onSurfaceVariant
                 s == null && error != null -> "Can't reach" to cs.error
                 s == null -> "Connecting…" to cs.onSurfaceVariant
                 stale -> "Not running" to cs.error
@@ -147,14 +152,21 @@ fun ShrinkerCard(pc: SavedPc, share: String, folder: String) {
                 else -> "Idle" to cs.onSurfaceVariant
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("PC video shrinker", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                Text("Small video copies (on the PC)", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
                 Surface(color = color.copy(alpha = 0.15f), shape = MaterialTheme.shapes.small) {
                     Text("● $label", Modifier.padding(horizontal = 8.dp, vertical = 3.dp), color = color, style = MaterialTheme.typography.labelLarge)
                 }
             }
             if (s == null) {
                 Spacer(Modifier.height(6.dp))
-                Text(error ?: "Reading status from the PC…", style = small, color = if (error != null) cs.error else cs.onSurfaceVariant)
+                Text(
+                    when {
+                        missing -> "One-time step on the PC: download SMBSyncShrinker.exe and double-click it. " +
+                            "It finds this backup by itself and makes 1080p copies of your videos."
+                        else -> error ?: "Reading status from the PC…"
+                    },
+                    style = small, color = if (error != null && !missing) cs.error else cs.onSurfaceVariant,
+                )
                 return@Column
             }
             if (stale) {
@@ -196,7 +208,11 @@ fun ShrinkerCard(pc: SavedPc, share: String, folder: String) {
             }
 
             if (!stale) {
-                Spacer(Modifier.height(10.dp))
+                androidx.compose.material3.TextButton(onClick = { details = !details }, contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)) {
+                    Text(if (details) "Hide PC details" else "PC details")
+                }
+            }
+            if (!stale && details) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Meter("CPU", s.cpu / 100, "${s.cpu.toInt()}%")
                     Meter("RAM", if (s.ramTotal > 0) s.ramUsed.toDouble() / s.ramTotal else 0.0, "${fmtGb(s.ramUsed)} of ${fmtGb(s.ramTotal)}")
@@ -215,7 +231,7 @@ fun ShrinkerCard(pc: SavedPc, share: String, folder: String) {
                     }
                 }
             }
-            if (s.recent.isNotEmpty()) {
+            if (details && s.recent.isNotEmpty()) {
                 Spacer(Modifier.height(8.dp))
                 s.recent.takeLast(3).forEach {
                     Text(it, style = small, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)

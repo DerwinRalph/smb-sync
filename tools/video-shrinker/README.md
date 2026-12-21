@@ -36,6 +36,20 @@ file is more than 45 s old.
 - Only one copy runs per output folder (lock file).
 - ffmpeg runs at below-normal priority, one video at a time.
 
+## For users: one file
+
+`SMBSyncShrinker.exe` is all a user needs (plus ffmpeg with an NVIDIA GPU):
+
+1. In the SMB Sync app, turn on **Photo backup**. Its first backup leaves `.smbsync\backup.json` in the PC folder.
+2. On the PC, double-click `SMBSyncShrinker.exe` → **Yes**. It copies itself to
+   `%LOCALAPPDATA%\Programs\SMB Sync Shrinker`, starts with Windows (no admin rights, no window) and appears
+   in **Settings → Apps**, where it can be uninstalled.
+3. Nothing to configure: every pass it looks through this PC's shared folders (4 levels deep) for backup
+   folders with that marker, and skips any the phone has switched off (`"enabled": false`).
+
+Copies go to `<backup folder>\.smbsync\1080p\`, the live status to `<backup folder>\.smbsync\status.json`.
+Double-click it again to see what it's working on or to uninstall.
+
 ## Build and run
 
 ```powershell
@@ -58,8 +72,8 @@ min_saving_percent = 20
 .\target\release\shrinker.exe             # keep watching
 ```
 
-`shrinker-bg.exe` is the same program with no console window, for starting with Windows; it writes only
-to the log (or `shrinker-error.txt` next to the program if it can't start).
+`SMBSyncShrinker.exe` is the same program without a console window; started with options from a terminal
+(`--once`, `--dry-run`) it prints there. Startup problems go to `shrinker-error.txt` next to it.
 
 ## Tests
 

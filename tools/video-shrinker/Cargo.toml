@@ -9,6 +9,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 sysinfo = "0.40.5"
+windows-sys = { version = "0.101.0", features = ["Win32_UI_WindowsAndMessaging", "Win32_System_Console", "Win32_Foundation"] }
 
 [[bin]]
 # Console version: for --once, --dry-run and watching the log live.
@@ -16,9 +17,9 @@ name = "shrinker"
 path = "src/main.rs"
 
 [[bin]]
-# Same program without a console window, for starting with Windows.
-name = "shrinker-bg"
-path = "src/bg.rs"
+# The one file users download: double-click to install, runs with no window, starts with Windows.
+name = "SMBSyncShrinker"
+path = "src/standalone.rs"
 
 [profile.release]
 strip = true

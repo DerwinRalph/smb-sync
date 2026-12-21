@@ -255,7 +255,7 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                         } catch (_: Exception) {
                         }
                     }
-                }, { isStopped }).run()
+                }, { isStopped }, marker = markerJson(ps)).run()
             }
             ok = r.errors.isEmpty()
             msg = r.summary()

@@ -67,18 +67,65 @@ pub struct Status {
     pub pc: PcStats,
 }
 
-/// Shared between the worker and the thread that writes the file.
+/// One status file to keep up to date, with the totals of its own backup folder.
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub status: PathBuf,
+    pub totals: Totals,
+}
+
+/// Shared between the worker and the thread that writes the files.
 #[derive(Clone, Default)]
-pub struct Live(Arc<Mutex<Status>>);
+pub struct Live {
+    status: Arc<Mutex<Status>>,
+    targets: Arc<Mutex<Vec<Target>>>,
+    /// The status file of the backup folder being worked on right now.
+    current: Arc<Mutex<Option<PathBuf>>>,
+}
 
 impl Live {
     pub fn update(&self, f: impl FnOnce(&mut Status)) {
-        if let Ok(mut s) = self.0.lock() {
+        if let Ok(mut s) = self.status.lock() {
             f(&mut s);
         }
     }
     pub fn snapshot(&self) -> Status {
-        self.0.lock().map(|s| s.clone()).unwrap_or_default()
+        self.status.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+    pub fn set_targets(&self, t: Vec<Target>) {
+        *self.targets.lock().unwrap() = t;
+    }
+    pub fn set_current(&self, status: Option<&Path>) {
+        *self.current.lock().unwrap() = status.map(|p| p.to_path_buf());
+    }
+    pub fn set_totals(&self, status: &Path, totals: Totals) {
+        if let Some(t) = self.targets.lock().unwrap().iter_mut().find(|t| t.status == status) {
+            t.totals = totals.clone();
+        }
+        self.update(|s| s.totals = totals);
+    }
+
+    /// What each status file should say: the folder being worked on gets everything; the others just
+    /// see an idle shrinker with their own totals.
+    pub fn files(&self) -> Vec<(PathBuf, Status)> {
+        let snap = self.snapshot();
+        let cur = self.current.lock().unwrap().clone();
+        self.targets
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                let mut s = snap.clone();
+                s.totals = t.totals.clone();
+                if cur.as_deref() != Some(t.status.as_path()) && s.state != "idle" && s.state != "starting" {
+                    s.state = "idle".into();
+                    s.file.clear();
+                    s.progress = 0.0;
+                    s.queue = 0;
+                }
+                (t.status.clone(), s)
+            })
+            .collect()
     }
     pub fn line(&self, msg: &str) {
         self.update(|s| {
@@ -176,12 +223,11 @@ pub fn parse_nvidia_smi(text: &str) -> (Option<f32>, Option<f32>, Option<u64>, O
     (f(0), f(1), mib(2), mib(3))
 }
 
-/// Writes the status file every 2 s while working and every 10 s while idle, until the program exits.
-pub fn start_writer(live: Live, out: PathBuf) {
+/// Writes the status files every 2 s while working and every 10 s while idle, until the program exits.
+/// `disk_of` picks which drive's free space and activity to report.
+pub fn start_writer(live: Live, disk_of: PathBuf) {
     std::thread::spawn(move || {
-        let mut sampler = Sampler::new(&out);
-        let path = out.join(crate::STATE_DIR).join(STATUS_FILE);
-        let tmp = out.join(crate::STATE_DIR).join("status.json.tmp");
+        let mut sampler = Sampler::new(&disk_of);
         loop {
             let busy = live.snapshot().state != "idle";
             let pc = sampler.sample(busy);
@@ -190,15 +236,22 @@ pub fn start_writer(live: Live, out: PathBuf) {
                 s.updated = crate::now_ms();
                 s.version = 1;
             });
-            if let Ok(json) = serde_json::to_vec_pretty(&live.snapshot()) {
-                // Write then rename, so a reader never sees half a file.
-                if fs::write(&tmp, json).is_ok() {
-                    let _ = fs::rename(&tmp, &path);
-                }
+            for (path, status) in live.files() {
+                write_status(&path, &status);
             }
             std::thread::sleep(Duration::from_secs(if busy { 2 } else { 10 }));
         }
     });
+}
+
+/// Write then rename, so a reader never sees half a file.
+pub fn write_status(path: &Path, status: &Status) {
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(json) = serde_json::to_vec_pretty(status) {
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
 }
 
 /// Reads ffmpeg's `-progress` lines: returns (seconds encoded so far, speed) when a block ends.
@@ -240,6 +293,23 @@ mod tests {
         parse_progress_line("out_time_us=N/A", &mut t, &mut sp);
         parse_progress_line("speed=N/A", &mut t, &mut sp);
         assert_eq!((t, sp), (4.0, 0.0));
+    }
+
+    #[test]
+    fn each_folder_gets_its_own_totals_and_only_the_busy_one_sees_progress() {
+        let l = Live::default();
+        let (a, b) = (PathBuf::from("A/status.json"), PathBuf::from("B/status.json"));
+        l.set_targets(vec![Target { status: a.clone(), totals: Totals::default() }, Target { status: b.clone(), totals: Totals::default() }]);
+        l.set_totals(&b, Totals { shrunk: 7, ..Default::default() });
+        l.set_current(Some(&a));
+        l.update(|s| {
+            s.state = "encoding".into();
+            s.file = "Camera/x.mp4".into();
+            s.progress = 0.5;
+        });
+        let f = l.files();
+        assert_eq!((f[0].1.state.as_str(), f[0].1.file.as_str(), f[0].1.totals.shrunk), ("encoding", "Camera/x.mp4", 0));
+        assert_eq!((f[1].1.state.as_str(), f[1].1.file.as_str(), f[1].1.totals.shrunk), ("idle", "", 7));
     }
 
     #[test]

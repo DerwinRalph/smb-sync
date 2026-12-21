@@ -6,6 +6,47 @@ import java.io.FileInputStream
 /** Work id, log file and progress key used for photo backup (folder pairs use UUIDs). */
 const val PHOTOS_ID = "photos"
 
+/** The app's hidden folder inside the PC backup folder: marker, and what the PC video shrinker writes. */
+const val APP_DIR = ".smbsync"
+/** Tells the PC video shrinker "this folder is a photo backup"; it only works on folders that have it. */
+const val MARKER = "$APP_DIR/backup.json"
+const val SHRINKER_STATUS = "$APP_DIR/status.json"
+
+private val ENABLED = Regex(""""enabled"\s*:\s*(true|false)""")
+
+/** The On/Off value in a marker's text (no JSON library, so it also runs in plain unit tests). */
+fun markerEnabled(text: String): Boolean = ENABLED.find(text)?.groupValues?.get(1) != "false"
+
+/** Marker contents for this phone; `enabled` mirrors the Photo backup switch. */
+fun markerJson(ps: PhotoSettings): String = """{
+  "app": "SMB Sync",
+  "kind": "photo backup",
+  "version": 1,
+  "enabled": ${ps.auto},
+  "phone": "${(android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL).replace("\"", "")}",
+  "phoneFolder": "${ps.phoneFolder.replace("\\", "/").replace("\"", "")}",
+  "updated": ${System.currentTimeMillis()}
+}
+"""
+
+/**
+ * Makes sure the marker in the PC folder exists and says the same On/Off as [text]. An existing marker with
+ * the same On/Off is left alone. Only ever writes inside the app's own .smbsync folder.
+ */
+fun putMarker(pc: Remote, text: String, now: Long, stopped: () -> Boolean = { false }): Boolean {
+    val have = try {
+        val buf = java.io.ByteArrayOutputStream()
+        pc.download(MARKER, buf, {}, stopped)
+        markerEnabled(buf.toString(Charsets.UTF_8.name()))
+    } catch (_: Exception) {
+        null
+    }
+    if (have == markerEnabled(text)) return false
+    pc.mkdirs(APP_DIR)
+    pc.upload(MARKER, text.toByteArray().inputStream(), now, {}, stopped)
+    return true
+}
+
 /** One file the backup will copy. [target] differs from [rel] when the PC already has another file by that name. */
 class BackupItem(val rel: String, val target: String, val size: Long, val mtime: Long) {
     val renamed: Boolean get() = target != rel
@@ -36,6 +77,8 @@ class PhotoBackup(
     private val now: () -> Long = System::currentTimeMillis,
     /** Files changed more recently than this may still be being written by the camera. */
     private val minAgeMs: Long = 15_000,
+    /** Contents of the marker file left in the PC folder; null = don't write one (tests). */
+    private val marker: String? = null,
 ) {
     private class Done(val size: Long, val mtime: Long)
 
@@ -145,8 +188,19 @@ class PhotoBackup(
         false
     }
 
+    /** Leaves (or updates) the marker that lets the PC video shrinker find this backup folder. */
+    private fun writeMarker() {
+        val text = marker ?: return
+        try {
+            if (putMarker(pc, text, now(), stopped)) log(LogType.INFO, "Told the PC video shrinker about this backup folder", 0)
+        } catch (e: Exception) {
+            log(LogType.INFO, "Couldn't write the backup marker: ${friendlyError(e)}", 0)
+        }
+    }
+
     fun run(): BackupResult {
         val items = plan()
+        writeMarker()
         val errors = ArrayList<String>()
         if (alreadyThere > 0) log(LogType.INFO, "$alreadyThere already on the PC", 0)
         if (items.isEmpty()) return BackupResult(0, 0, alreadyThere, errors)

@@ -33,10 +33,14 @@ private class BackupPc(private val dir: File) : Remote {
         return Meta(rel, false, f(rel).length(), f(rel).lastModified())
     }
     override fun mkdirs(relDir: String) { f(relDir).mkdirs() }
-    override fun download(rel: String, out: OutputStream, onBytes: (Long) -> Unit, stopped: () -> Boolean) =
-        throw AssertionError("backup must never download")
+    override fun download(rel: String, out: OutputStream, onBytes: (Long) -> Unit, stopped: () -> Boolean) {
+        if (!rel.startsWith(".smbsync/")) throw AssertionError("backup must never download photos")
+        if (!f(rel).exists()) throw java.io.FileNotFoundException(rel)
+        out.write(f(rel).readBytes())
+    }
     override fun upload(rel: String, input: InputStream, mtime: Long, onBytes: (Long) -> Unit, stopped: () -> Boolean) {
-        if (f(rel).exists()) throw AssertionError("backup tried to overwrite $rel on the PC")
+        // Only the app's own marker may be replaced; photos never.
+        if (f(rel).exists() && !rel.startsWith(".smbsync/")) throw AssertionError("backup tried to overwrite $rel on the PC")
         duringUpload(rel)
         val b = input.readBytes()
         f(rel).writeBytes(b)
@@ -219,6 +223,34 @@ class PhotoBackupTest {
         pc.duringUpload = {}
         backup()
         assertEquals(5, pcFiles().size)
+    }
+
+    @Test
+    fun marker_writtenOnce_updatedOnlyWhenSwitchChanges_notByPreview() {
+        write(phone, "Camera/IMG_1.jpg", "photo1")
+        val on1 = """{"app":"SMB Sync","enabled": true, "n": 1}"""
+        val on2 = """{"app":"SMB Sync","enabled": true, "n": 2}"""
+        val off = """{"app":"SMB Sync","enabled": false}"""
+        PhotoBackup(phone, pc, state, now = { clock }, marker = on1).plan() // preview
+        assertFalse(File(pcDir, ".smbsync/backup.json").exists())
+        PhotoBackup(phone, pc, state, now = { clock }, marker = on1).run()
+        assertEquals(on1, File(pcDir, ".smbsync/backup.json").readText())
+        PhotoBackup(phone, pc, state, now = { clock }, marker = on2).run() // same switch: left alone
+        assertEquals(on1, File(pcDir, ".smbsync/backup.json").readText())
+        assertTrue(putMarker(pc, off, clock)) // switched off on the phone
+        assertEquals(off, File(pcDir, ".smbsync/backup.json").readText())
+        assertFalse(markerEnabled(File(pcDir, ".smbsync/backup.json").readText()))
+        assertTrue(markerEnabled("""{"app":"SMB Sync"}""")) // older marker without the switch counts as on
+        assertEquals(listOf(".smbsync/backup.json", "Camera/IMG_1.jpg"), pcFiles())
+    }
+
+    @Test
+    fun appFolderOnPc_isNotTreatedAsPhotos() {
+        write(pcDir, ".smbsync/1080p/Camera/VID.mp4", "copy made by the PC")
+        write(phone, "Camera/VID.mp4", "original")
+        PhotoBackup(phone, pc, state, now = { clock }, marker = "m").run()
+        assertEquals("original", File(pcDir, "Camera/VID.mp4").readText())
+        assertEquals("copy made by the PC", File(pcDir, ".smbsync/1080p/Camera/VID.mp4").readText())
     }
 
     @Test

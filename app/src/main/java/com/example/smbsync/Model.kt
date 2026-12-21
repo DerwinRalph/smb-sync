@@ -253,9 +253,6 @@ data class PhotoSettings(
     val lastOk: Boolean = true,
     /** False until the user has saved a setup once, so nothing runs on the defaults by accident. */
     val configured: Boolean = false,
-    /** Where the PC video shrinker writes its copies (share + folder on the saved PC); blank = not set up. */
-    val shrinkerShare: String = "",
-    val shrinkerFolder: String = "",
 ) {
     /** The PC side of a photo backup, shaped like a folder pair so [Smb] can use it. */
     fun target(pc: SavedPc) = pc.asPair().copy(remotePath = pcFolder)
@@ -295,7 +292,6 @@ object SettingsStore {
                             wifiOnly = j.optBoolean("wifiOnly", true), chargingOnly = j.optBoolean("chargingOnly", false),
                             lastRun = j.optLong("lastRun"), lastResult = j.optString("lastResult"), lastOk = j.optBoolean("lastOk", true),
                             configured = j.optBoolean("configured", false),
-                            shrinkerShare = j.optString("shrinkerShare"), shrinkerFolder = j.optString("shrinkerFolder"),
                         )
                     } ?: PhotoSettings(),
                 )
@@ -319,7 +315,6 @@ object SettingsStore {
                 put("phoneFolder", p.phoneFolder); put("pcFolder", p.pcFolder); put("auto", p.auto)
                 put("intervalMin", p.intervalMin); put("wifiOnly", p.wifiOnly); put("chargingOnly", p.chargingOnly)
                 put("lastRun", p.lastRun); put("lastResult", p.lastResult); put("lastOk", p.lastOk); put("configured", p.configured)
-                put("shrinkerShare", p.shrinkerShare); put("shrinkerFolder", p.shrinkerFolder)
             })
         }
         val target = file ?: return

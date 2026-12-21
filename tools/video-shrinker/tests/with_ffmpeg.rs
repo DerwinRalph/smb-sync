@@ -30,6 +30,11 @@ fn make(path: &Path, size: &str, codec: &str, bitrate: &str, extra: &[&str]) {
     f.set_modified(UNIX_EPOCH + Duration::from_secs(1_787_133_600)).unwrap(); // 2026-08-19
 }
 
+/// Everything in the backup folder except the app's own hidden .smbsync folder.
+fn snapshot_originals(root: &Path) -> Vec<(String, String, u64)> {
+    snapshot(root).into_iter().filter(|x| !x.0.starts_with(".smbsync")).collect()
+}
+
 fn snapshot(root: &Path) -> Vec<(String, String, u64)> {
     let mut v = Vec::new();
     fn walk(d: &Path, root: &Path, v: &mut Vec<(String, String, u64)>) {
@@ -57,7 +62,6 @@ fn full_pass_on_generated_videos() {
     let t: PathBuf = std::env::temp_dir().join(format!("shrinker-e2e-{}", std::process::id()));
     let _ = fs::remove_dir_all(&t);
     let src = t.join("Backup");
-    let out = t.join("Backup 1080p");
     let cam = src.join("Camera");
     make(&cam.join("4k.mp4"), "3840x2160", "hevc_nvenc", "60M", &[]);
     make(&cam.join("portrait-1080-h264.mp4"), "1080x1920", "h264_nvenc", "40M", &[]);
@@ -74,20 +78,22 @@ fn full_pass_on_generated_videos() {
     make(&cam.join("small.mp4"), "1920x1080", "hevc_nvenc", "4M", &[]);
     make(&cam.join(".temp-arriving.mp4"), "1920x1080", "hevc_nvenc", "4M", &[]);
     fs::write(cam.join("photo.jpg"), b"not a video").unwrap();
-    let before = snapshot(&src);
 
-    let cfg = parse_config(&format!("source = {}\noutput = {}\nmin_age_minutes = 0\n", src.display(), out.display())).unwrap();
-    let (s, o) = check_paths(&cfg).unwrap();
+    let cfg = parse_config("min_age_minutes = 0\n").unwrap();
+    // The normal layout: copies and state in the hidden .smbsync folder inside the backup folder.
+    let lay = layout(&src, None).unwrap();
+    let (s, o, state_dir) = (lay.src.clone(), lay.copies.clone(), lay.state.clone());
+    let before = snapshot_originals(&s);
     let mut log = |m: &str| println!("{m}");
     let stop = || false;
 
     // Dry run writes nothing.
-    let dry = run_once(&mut Ctx { cfg: &cfg, src: s.clone(), out: o.clone(), log: &mut log, stop: &stop, live: None }, true).unwrap();
+    let dry = run_once(&mut Ctx { cfg: &cfg, src: s.clone(), out: o.clone(), log: &mut log, stop: &stop, state: state_dir.clone(), status: lay.status.clone(), live: None }, true).unwrap();
     assert_eq!(dry.to_do.len(), 7);
-    assert!(!manifest_path(&o).exists());
+    assert!(!manifest_path(&state_dir).exists());
 
     let live = live::Live::default();
-    let sum = run_once(&mut Ctx { cfg: &cfg, src: s.clone(), out: o.clone(), log: &mut log, stop: &stop, live: Some(&live) }, false).unwrap();
+    let sum = run_once(&mut Ctx { cfg: &cfg, src: s.clone(), out: o.clone(), log: &mut log, stop: &stop, state: state_dir.clone(), status: lay.status.clone(), live: Some(&live) }, false).unwrap();
     assert_eq!((sum.shrunk, sum.kept, sum.failed), (4, 3, 0));
     // Live status after the pass: totals match the manifest, nothing in progress.
     let st = live.snapshot();
@@ -96,9 +102,9 @@ fn full_pass_on_generated_videos() {
     assert_eq!(st.pass_total, 7);
 
     // The originals are untouched, byte for byte, and nothing was added next to them.
-    assert_eq!(snapshot(&src), before);
+    assert_eq!(snapshot_originals(&s), before);
 
-    let m = load_manifest(&manifest_path(&o));
+    let m = load_manifest(&manifest_path(&state_dir));
     assert_eq!(m["Camera/4k.mp4"].status, "shrunk");
     assert_eq!(m["Camera/portrait-1080-h264.mp4"].status, "shrunk");
     assert_eq!(m["Camera/hdr.mp4"].status, "shrunk");
@@ -138,16 +144,16 @@ fn full_pass_on_generated_videos() {
         assert_eq!(q.pix_fmt, "yuv420p10le", "{name}");
     }
     // No leftover temp files, and only the four copies were written.
-    let outs: Vec<_> = snapshot(&o).into_iter().map(|x| x.0).filter(|p| !p.starts_with(STATE_DIR)).collect();
+    let outs: Vec<_> = snapshot(&o).into_iter().map(|x| x.0).collect();
     assert_eq!(outs.len(), 4, "{outs:?}");
 
     // Second pass: nothing to do.
-    let again = run_once(&mut Ctx { cfg: &cfg, src: s.clone(), out: o.clone(), log: &mut log, stop: &stop, live: None }, false).unwrap();
+    let again = run_once(&mut Ctx { cfg: &cfg, src: s.clone(), out: o.clone(), log: &mut log, stop: &stop, state: state_dir.clone(), status: lay.status.clone(), live: None }, false).unwrap();
     assert_eq!((again.shrunk, again.kept, again.failed), (0, 0, 0));
 
     // A second copy of the program can't run on the same folder.
-    let l = lock(&o).unwrap();
-    assert!(lock(&o).is_err());
+    let l = lock(&state_dir).unwrap();
+    assert!(lock(&state_dir).is_err());
     drop(l);
 
     fs::remove_dir_all(&t).unwrap();

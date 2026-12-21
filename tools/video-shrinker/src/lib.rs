@@ -16,14 +16,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub mod live;
 
+/// State folder used with a custom `output` folder from a config file.
 pub const STATE_DIR: &str = ".shrinker";
+/// The phone's folder inside each photo backup folder: marker, 1080p copies, shrinker state, live status.
+pub const APP_DIR: &str = ".smbsync";
+/// Written by the phone into its backup folder on the PC; the shrinker only works on folders that have it.
+pub const MARKER: &str = "backup.json";
 
 // ------------------------------------------------------------------ config
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub source: PathBuf,
-    pub output: PathBuf,
+    /// Only for unusual setups. Normally empty: backup folders are found by their marker (see [`discover`]).
+    pub source: Option<PathBuf>,
+    /// Where copies go for `source`; empty = `source\.smbsync\1080p`.
+    pub output: Option<PathBuf>,
     pub interval_minutes: u64,
     /// A file must be unchanged for this long before it is touched (it may still be arriving).
     pub min_age_secs: u64,
@@ -33,7 +40,13 @@ pub struct Config {
     pub ffprobe: String,
 }
 
-/// Reads `key = value` lines; `#` starts a comment.
+impl Default for Config {
+    fn default() -> Self {
+        parse_config("").unwrap()
+    }
+}
+
+/// Reads `key = value` lines; `#` starts a comment. Every setting is optional.
 pub fn parse_config(text: &str) -> Result<Config, String> {
     let mut m = HashMap::new();
     // Notepad and Windows PowerShell may start the file with a byte-order mark.
@@ -46,37 +59,117 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         let (k, v) = line.split_once('=').ok_or(format!("line {}: expected key = value", i + 1))?;
         m.insert(k.trim().to_lowercase(), v.trim().trim_matches('"').to_string());
     }
-    let need = |k: &str| m.get(k).filter(|v| !v.is_empty()).cloned().ok_or(format!("missing '{k}' in config"));
+    let path = |k: &str| m.get(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let num = |k: &str, d: f64| -> Result<f64, String> {
         m.get(k).map(|v| v.parse::<f64>().map_err(|_| format!("'{k}' must be a number"))).unwrap_or(Ok(d))
     };
-    Ok(Config {
-        source: PathBuf::from(need("source")?),
-        output: PathBuf::from(need("output")?),
+    let cfg = Config {
+        source: path("source"),
+        output: path("output"),
         interval_minutes: num("interval_minutes", 10.0)?.max(1.0) as u64,
         min_age_secs: (num("min_age_minutes", 2.0)? * 60.0).max(0.0) as u64,
         min_saving: num("min_saving_percent", 20.0)?.clamp(0.0, 90.0) / 100.0,
         ffmpeg: m.get("ffmpeg").cloned().unwrap_or_else(|| "ffmpeg".into()),
         ffprobe: m.get("ffprobe").cloned().unwrap_or_else(|| "ffprobe".into()),
-    })
+    };
+    if cfg.output.is_some() && cfg.source.is_none() {
+        return Err("'output' needs a 'source'".into());
+    }
+    Ok(cfg)
 }
 
-/// Refuses setups where writing to `output` could touch the originals.
-pub fn check_paths(cfg: &Config) -> Result<(PathBuf, PathBuf), String> {
-    let src = fs::canonicalize(&cfg.source).map_err(|e| format!("source folder {}: {e}", cfg.source.display()))?;
+/// Where one backup folder's originals, copies and shrinker files are.
+#[derive(Debug, Clone)]
+pub struct Layout {
+    pub src: PathBuf,
+    /// The 1080p copies, mirroring the folders of `src`.
+    pub copies: PathBuf,
+    /// Manifest, log and lock.
+    pub state: PathBuf,
+    /// Live status read by the phone.
+    pub status: PathBuf,
+}
+
+/// Works out (and creates) the folders for `src`. With no `output`, everything goes inside
+/// `src\.smbsync`, which the phone finds on its own. Refuses setups where writing could touch originals.
+pub fn layout(src: &Path, output: Option<&Path>) -> Result<Layout, String> {
+    let src = fs::canonicalize(src).map_err(|e| format!("backup folder {}: {e}", src.display()))?;
     if !src.is_dir() {
-        return Err(format!("source {} is not a folder", src.display()));
+        return Err(format!("{} is not a folder", src.display()));
     }
-    fs::create_dir_all(&cfg.output).map_err(|e| format!("can't create output folder {}: {e}", cfg.output.display()))?;
-    let out = fs::canonicalize(&cfg.output).map_err(|e| format!("output folder: {e}"))?;
-    if out == src || out.starts_with(&src) || src.starts_with(&out) {
-        return Err(format!(
-            "output folder {} must be outside the source folder {} (and not contain it)",
-            out.display(),
-            src.display()
-        ));
+    let (copies, state, status) = match output {
+        None => {
+            let app = src.join(APP_DIR);
+            (app.join("1080p"), app.join("shrinker"), app.join(live::STATUS_FILE))
+        }
+        Some(o) => (o.to_path_buf(), o.join(STATE_DIR), o.join(STATE_DIR).join(live::STATUS_FILE)),
+    };
+    for d in [&copies, &state] {
+        fs::create_dir_all(d).map_err(|e| format!("can't create {}: {e}", d.display()))?;
     }
-    Ok((src, out))
+    let copies = fs::canonicalize(&copies).map_err(|e| format!("copies folder: {e}"))?;
+    let state = fs::canonicalize(&state).map_err(|e| format!("state folder: {e}"))?;
+    if copies == src || src.starts_with(&copies) {
+        return Err(format!("copies folder {} can't be or contain the backup folder", copies.display()));
+    }
+    // Inside the backup folder is only allowed under a dot-folder: those are never scanned as originals,
+    // never backed up by the phone and skipped by SMB Sync folder pairs.
+    if let Ok(rel) = copies.strip_prefix(&src) {
+        let first = rel.components().next().map(|c| c.as_os_str().to_string_lossy().to_string()).unwrap_or_default();
+        if !first.starts_with('.') {
+            return Err(format!("copies folder {} must be outside the backup folder or in a dot-folder", copies.display()));
+        }
+    }
+    Ok(Layout { src, copies, state, status })
+}
+
+/// Paths of the folders this PC shares, from the registry (no admin rights needed).
+pub fn shared_folders() -> Vec<PathBuf> {
+    let out = hidden(Command::new("reg"))
+        .args(["query", r"HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer\Shares"])
+        .output();
+    out.map(|o| parse_share_paths(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default()
+}
+
+pub fn parse_share_paths(reg_output: &str) -> Vec<PathBuf> {
+    reg_output
+        .lines()
+        .filter_map(|l| {
+            let rest = &l[l.find("Path=")? + 5..];
+            Some(PathBuf::from(rest.split(r"\0").next().unwrap_or("").trim_end()))
+        })
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect()
+}
+
+/// Photo backup folders: folders (up to 4 levels inside a shared folder) where the phone left
+/// `.smbsync\backup.json`. Nothing outside these is ever read.
+pub fn discover(shares: &[PathBuf]) -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+        if dir.join(APP_DIR).join(MARKER).is_file() {
+            out.push(dir.to_path_buf());
+            return; // a backup folder's own subfolders are photos, not more backups
+        }
+        if depth == 0 {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let skip = name.starts_with('.') || name.starts_with('$') || name == "AppData" || name == "System Volume Information";
+            if !skip && e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                walk(&e.path(), depth - 1, out);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for s in shares {
+        walk(s, 4, &mut found);
+    }
+    let mut canon: Vec<PathBuf> = found.into_iter().filter_map(|p| fs::canonicalize(p).ok()).collect();
+    canon.sort();
+    canon.dedup();
+    canon
 }
 
 // ------------------------------------------------------------------ files
@@ -238,8 +331,8 @@ pub struct Entry {
     pub at: u64,
 }
 
-pub fn manifest_path(out: &Path) -> PathBuf {
-    out.join(STATE_DIR).join("manifest.jsonl")
+pub fn manifest_path(state: &Path) -> PathBuf {
+    state.join("manifest.jsonl")
 }
 
 /// Latest entry per file (the file is append-only; later lines win).
@@ -321,7 +414,12 @@ fn remove_in_output(out: &Path, p: &Path) {
 pub struct Ctx<'a> {
     pub cfg: &'a Config,
     pub src: PathBuf,
+    /// Where the copies go.
     pub out: PathBuf,
+    /// Where the manifest goes.
+    pub state: PathBuf,
+    /// This folder's live status file.
+    pub status: PathBuf,
     pub log: &'a mut dyn FnMut(&str),
     pub stop: &'a dyn Fn() -> bool,
     /// Live status for the phone; `None` in tests that don't need it.
@@ -332,6 +430,11 @@ impl Ctx<'_> {
     fn live(&self, f: impl FnOnce(&mut live::Status)) {
         if let Some(l) = self.live {
             l.update(f);
+        }
+    }
+    fn set_totals(&self, t: live::Totals) {
+        if let Some(l) = self.live {
+            l.set_totals(&self.status, t);
         }
     }
 }
@@ -367,14 +470,12 @@ pub struct Summary {
 /// One pass over the source folder. With `dry_run` nothing is written; the list of videos that would be
 /// processed is returned in `to_do`.
 pub fn run_once(ctx: &mut Ctx, dry_run: bool) -> Result<Summary, String> {
-    let mpath = manifest_path(&ctx.out);
+    let mpath = manifest_path(&ctx.state);
     let done = load_manifest(&mpath);
     let mut sum = Summary::default();
     let now = now_ms();
-    ctx.live(|s| {
-        s.state = "scanning".into();
-        s.totals = totals(&done);
-    });
+    ctx.set_totals(totals(&done));
+    ctx.live(|s| s.state = "scanning".into());
     let mut todo = Vec::new();
     for f in find_videos(&ctx.src) {
         if let Some(e) = done.get(&f.rel) {
@@ -421,8 +522,7 @@ pub fn run_once(ctx: &mut Ctx, dry_run: bool) -> Result<Summary, String> {
                     _ => sum.failed += 1,
                 }
                 append_manifest(&mpath, &e).map_err(|err| format!("can't write manifest: {err}"))?;
-                let t = totals(&load_manifest(&mpath));
-                ctx.live(|s| s.totals = t);
+                ctx.set_totals(totals(&load_manifest(&mpath)));
             }
             None => sum.waiting += 1,
         }
@@ -644,9 +744,8 @@ fn process(ctx: &mut Ctx, f: &Found) -> Option<Entry> {
 /// Holds an exclusive lock file for as long as it lives, so two copies never work on the same folder.
 pub struct Lock(#[allow(dead_code)] fs::File);
 
-pub fn lock(out: &Path) -> Result<Lock, String> {
-    let dir = out.join(STATE_DIR);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+pub fn lock(dir: &Path) -> Result<Lock, String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut o = fs::OpenOptions::new();
     o.create(true).write(true);
     #[cfg(windows)]
@@ -661,34 +760,72 @@ pub fn lock(out: &Path) -> Result<Lock, String> {
 mod tests {
     use super::*;
 
-    fn cfg(src: &Path, out: &Path) -> Config {
-        parse_config(&format!("source = {}\noutput = {}\n", src.display(), out.display())).unwrap()
-    }
-
     #[test]
     fn config_defaults_and_errors() {
         let c = parse_config("# test\nsource = D:\\A\noutput = \"D:\\B\"\nmin_age_minutes = 0.5\n").unwrap();
-        assert_eq!(c.source, PathBuf::from("D:\\A"));
-        assert_eq!(c.output, PathBuf::from("D:\\B"));
+        assert_eq!(c.source, Some(PathBuf::from("D:\\A")));
+        assert_eq!(c.output, Some(PathBuf::from("D:\\B")));
         assert_eq!(c.min_age_secs, 30);
         assert_eq!(c.interval_minutes, 10);
         assert!((c.min_saving - 0.2).abs() < 1e-9);
-        assert!(parse_config("source = x\n").is_err());
-        assert_eq!(parse_config("\u{feff}source = a\noutput = b\n").unwrap().source, PathBuf::from("a")); // BOM
-        assert!(parse_config("source = x\noutput = y\ninterval_minutes = soon\n").is_err());
+        let d = Config::default(); // no config file at all is the normal case
+        assert_eq!((d.source, d.output, d.min_age_secs), (None, None, 120));
+        assert!(parse_config("output = x\n").is_err());
+        assert_eq!(parse_config("\u{feff}source = a\n").unwrap().source, Some(PathBuf::from("a"))); // BOM
+        assert!(parse_config("interval_minutes = soon\n").is_err());
     }
 
     #[test]
-    fn output_inside_source_is_refused() {
+    fn phone_switch_in_marker() {
+        let t = std::env::temp_dir().join(format!("shrinktest-marker-{}", std::process::id()));
+        fs::create_dir_all(t.join(APP_DIR)).unwrap();
+        let m = t.join(APP_DIR).join(MARKER);
+        fs::write(&m, r#"{"app":"SMB Sync","enabled":true}"#).unwrap();
+        assert!(marker_enabled(&t));
+        fs::write(&m, r#"{"app":"SMB Sync","enabled":false}"#).unwrap();
+        assert!(!marker_enabled(&t));
+        fs::write(&m, r#"{"app":"SMB Sync"}"#).unwrap(); // older marker without the switch
+        assert!(marker_enabled(&t));
+        fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn layouts_never_put_copies_among_the_originals() {
         let t = std::env::temp_dir().join(format!("shrinktest-paths-{}", std::process::id()));
         let src = t.join("Backup");
         fs::create_dir_all(&src).unwrap();
-        assert!(check_paths(&cfg(&src, &src.join("1080p"))).is_err());
-        assert!(check_paths(&cfg(&src, &src)).is_err());
-        assert!(check_paths(&cfg(&src.join("x"), &t)).is_err()); // missing source
+        let l = layout(&src, None).unwrap(); // default: hidden .smbsync folder
+        assert!(l.copies.ends_with(Path::new(".smbsync").join("1080p")));
+        assert!(l.status.ends_with(Path::new(".smbsync").join("status.json")));
+        assert!(layout(&src, Some(&src.join("1080p"))).is_err()); // visible folder inside the originals
+        assert!(layout(&src, Some(&src)).is_err());
+        assert!(layout(&src.join("missing"), None).is_err());
         fs::create_dir_all(src.join("inner")).unwrap();
-        assert!(check_paths(&cfg(&src.join("inner"), &src)).is_err()); // output contains source
-        assert!(check_paths(&cfg(&src, &t.join("Backup 1080p"))).is_ok());
+        assert!(layout(&src.join("inner"), Some(&src)).is_err()); // copies folder contains the originals
+        assert!(layout(&src, Some(&t.join("Backup 1080p"))).is_ok());
+        fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn shares_from_registry_and_marker_discovery() {
+        let reg = "HKEY_LOCAL_MACHINE\\...\\Shares\r\n    Backup    REG_MULTI_SZ    CATimeout=0\\0CSCFlags=2048\\0Path=D:\\Photos and Videos\\Backup\\0Permissions=860\\0Type=0\r\n    Users    REG_MULTI_SZ    Path=C:\\Users\\0Type=0\r\n";
+        assert_eq!(parse_share_paths(reg), vec![PathBuf::from("D:\\Photos and Videos\\Backup"), PathBuf::from("C:\\Users")]);
+
+        let t = std::env::temp_dir().join(format!("shrinktest-disc-{}", std::process::id()));
+        let share = t.join("Share");
+        for d in ["Phone A/.smbsync", "Phone A/Camera/.smbsync", "Other/x/Phone B/.smbsync", "Plain/Camera", ".hidden/P/.smbsync"] {
+            fs::create_dir_all(share.join(d)).unwrap();
+        }
+        fs::write(share.join("Phone A/.smbsync/backup.json"), "{}").unwrap();
+        fs::write(share.join("Phone A/Camera/.smbsync/backup.json"), "{}").unwrap(); // inside a backup: ignored
+        fs::write(share.join("Other/x/Phone B/.smbsync/backup.json"), "{}").unwrap();
+        fs::write(share.join(".hidden/P/.smbsync/backup.json"), "{}").unwrap();
+        let mut found: Vec<String> = discover(&[share.clone()])
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        found.sort();
+        assert_eq!(found, vec!["Phone A", "Phone B"]);
         fs::remove_dir_all(&t).unwrap();
     }
 
@@ -785,29 +922,222 @@ fn stamp() -> String {
 
 const USAGE: &str = "video-shrinker: makes 1080p copies of backed-up videos. Never changes the originals.
 
-  shrinker [--config FILE] [--once | --dry-run]
+  shrinker              keep watching (one pass every 10 minutes)
+  shrinker --once       one pass, then exit
+  shrinker --dry-run    list what a pass would do, write nothing
+  shrinker --install    install SMBSyncShrinker.exe for this user and start it (same as double-clicking it)
+  shrinker --uninstall  stop it, remove it from Windows startup and Settings > Apps
 
-  (no option)  keep watching: one pass every interval_minutes
-  --once       one pass, then exit
-  --dry-run    list the videos a pass would process, write nothing
+No setup is needed: it works on every photo backup folder the SMB Sync app has set up on this PC's
+shared folders (they contain .smbsync\\backup.json). Copies go to <backup folder>\\.smbsync\\1080p.
 
-The config file defaults to shrinker.ini next to the program. Example:
-  source = D:\\Photos and Videos\\Backup
-  output = D:\\Photos and Videos\\Backup 1080p
+Optional shrinker.ini next to the program (all lines optional):
   interval_minutes = 10
   min_age_minutes = 2
-  min_saving_percent = 20";
+  min_saving_percent = 20
+  ffmpeg = C:\\path\\to\\ffmpeg.exe
+  ffprobe = C:\\path\\to\\ffprobe.exe
+  source = D:\\Some folder        (only to name one folder by hand instead)
+  output = D:\\Some other folder  (copies for that source; default <source>\\.smbsync\\1080p)";
+
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_NAME: &str = "SMB Sync video shrinker";
+const UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\SMBSyncShrinker";
+pub const EXE_NAME: &str = "SMBSyncShrinker.exe";
+
+fn exe_dir() -> PathBuf {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(|| ".".into())
+}
+
+/// Per-user install folder: %LOCALAPPDATA%\Programs\SMB Sync Shrinker (no admin rights needed).
+pub fn install_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    base.join("Programs").join("SMB Sync Shrinker")
+}
+
+/// The photo backup folders to work on this pass.
+fn backup_folders(cfg: &Config) -> Result<Vec<Layout>, String> {
+    if let Some(src) = &cfg.source {
+        return layout(src, cfg.output.as_deref()).map(|l| vec![l]);
+    }
+    let mut v = Vec::new();
+    for src in discover(&shared_folders()) {
+        if !marker_enabled(&src) {
+            continue; // switched off on the phone
+        }
+        match layout(&src, None) {
+            Ok(l) => v.push(l),
+            Err(e) => eprintln!("skipping {}: {e}", src.display()),
+        }
+    }
+    Ok(v)
+}
+
+/// The phone sets `"enabled": false` in its marker when photo backup is switched off.
+pub fn marker_enabled(src: &Path) -> bool {
+    fs::read_to_string(src.join(APP_DIR).join(MARKER))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .map(|v| v["enabled"].as_bool().unwrap_or(true))
+        .unwrap_or(true)
+}
+
+/// ffmpeg next to the program wins over the one on PATH.
+fn tools(cfg: &mut Config) {
+    for (field, name) in [(&mut cfg.ffmpeg, "ffmpeg.exe"), (&mut cfg.ffprobe, "ffprobe.exe")] {
+        let local = exe_dir().join(name);
+        if (field == "ffmpeg" || field == "ffprobe") && local.is_file() {
+            *field = local.display().to_string();
+        }
+    }
+}
+
+pub fn has_nvenc(cfg: &Config) -> Result<(), String> {
+    let o = hidden(Command::new(&cfg.ffmpeg)).args(["-hide_banner", "-encoders"]).output().map_err(|_| {
+        "ffmpeg isn't installed. Open PowerShell and run:\n\n    winget install Gyan.FFmpeg\n\nthen start this again.".to_string()
+    })?;
+    if String::from_utf8_lossy(&o.stdout).contains("hevc_nvenc") {
+        Ok(())
+    } else {
+        Err("This PC's ffmpeg can't use an NVIDIA graphics card for HEVC (hevc_nvenc). An NVIDIA card and a full ffmpeg build are needed.".into())
+    }
+}
+
+fn reg(args: &[&str]) -> bool {
+    hidden(Command::new("reg")).args(args).output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+pub fn is_installed() -> bool {
+    reg(&["query", RUN_KEY, "/v", RUN_NAME])
+}
+
+/// Stops other running copies of the standalone program (never this process).
+fn stop_others() {
+    let _ = hidden(Command::new("taskkill"))
+        .args(["/F", "/IM", EXE_NAME, "/FI"])
+        .arg(format!("PID ne {}", std::process::id()))
+        .output();
+}
+
+/// Copies this program to the install folder, starts it with Windows (this user only, no admin), lists it
+/// under Settings → Apps, and starts it now.
+pub fn install(cfg: &Config) -> Result<String, String> {
+    has_nvenc(cfg)?;
+    let dir = install_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+    let exe = dir.join(EXE_NAME);
+    stop_others();
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    if fs::canonicalize(&me).ok() != fs::canonicalize(&exe).ok() {
+        // The old copy may take a moment to exit.
+        let mut copied = Err(std::io::Error::other("not tried"));
+        for _ in 0..10 {
+            copied = fs::copy(&me, &exe);
+            if copied.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        copied.map_err(|e| format!("can't copy the program to {}: {e}", exe.display()))?;
+    }
+    let quoted = format!("\"{}\"", exe.display());
+    let run_cmd = format!("{quoted} --background");
+    let uninstall_cmd = format!("{quoted} --uninstall");
+    let version = env!("CARGO_PKG_VERSION");
+    let ok = reg(&["add", RUN_KEY, "/v", RUN_NAME, "/t", "REG_SZ", "/f", "/d", &run_cmd])
+        && reg(&["add", UNINSTALL_KEY, "/v", "DisplayName", "/t", "REG_SZ", "/f", "/d", "SMB Sync video shrinker"])
+        && reg(&["add", UNINSTALL_KEY, "/v", "DisplayVersion", "/t", "REG_SZ", "/f", "/d", version])
+        && reg(&["add", UNINSTALL_KEY, "/v", "Publisher", "/t", "REG_SZ", "/f", "/d", "SMB Sync"])
+        && reg(&["add", UNINSTALL_KEY, "/v", "DisplayIcon", "/t", "REG_SZ", "/f", "/d", &quoted])
+        && reg(&["add", UNINSTALL_KEY, "/v", "InstallLocation", "/t", "REG_SZ", "/f", "/d", &dir.display().to_string()])
+        && reg(&["add", UNINSTALL_KEY, "/v", "UninstallString", "/t", "REG_SZ", "/f", "/d", &uninstall_cmd])
+        && reg(&["add", UNINSTALL_KEY, "/v", "NoModify", "/t", "REG_DWORD", "/f", "/d", "1"])
+        && reg(&["add", UNINSTALL_KEY, "/v", "NoRepair", "/t", "REG_DWORD", "/f", "/d", "1"]);
+    if !ok {
+        return Err("Windows refused to add it to startup".into());
+    }
+    hidden(Command::new(&exe)).arg("--background").spawn().map_err(|e| format!("couldn't start it: {e}"))?;
+    Ok(format!(
+        "Installed. The video shrinker now runs in the background and starts whenever you log in.\n\n{}\n\nRemove it any time from Settings → Apps.",
+        watching_text(cfg)
+    ))
+}
+
+pub fn watching_text(cfg: &Config) -> String {
+    let found = backup_folders(cfg).unwrap_or_default();
+    if found.is_empty() {
+        "No photo backups yet. On your phone, in SMB Sync, turn on Photo backup – it's found automatically.".into()
+    } else {
+        let mut s = "Making 1080p video copies for:".to_string();
+        for l in &found {
+            s += &format!("\n  {}", l.src.display().to_string().trim_start_matches(r"\\?\"));
+        }
+        s
+    }
+}
+
+/// The settings to use when started without --config: shrinker.ini next to the program if there is one.
+pub fn default_config() -> Config {
+    let mut cfg = fs::read_to_string(exe_dir().join("shrinker.ini"))
+        .ok()
+        .and_then(|t| parse_config(&t).ok())
+        .unwrap_or_default();
+    tools(&mut cfg);
+    cfg
+}
+
+/// Whether another copy of the standalone program is running (not counting this one).
+pub fn other_running() -> bool {
+    let out = hidden(Command::new("tasklist"))
+        .args(["/FO", "CSV", "/NH", "/FI"])
+        .arg(format!("IMAGENAME eq {EXE_NAME}"))
+        .output();
+    let me = std::process::id().to_string();
+    out.map(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter(|l| l.contains(EXE_NAME))
+            .any(|l| l.split(',').nth(1).map(|p| p.trim_matches('"') != me).unwrap_or(false))
+    })
+    .unwrap_or(false)
+}
+
+/// Starts the installed copy in the background.
+pub fn start_installed() -> bool {
+    hidden(Command::new(install_dir().join(EXE_NAME))).arg("--background").spawn().is_ok()
+}
+
+/// Stops it, removes it from startup and from Settings → Apps, and deletes the installed program.
+/// Copies already made stay in each backup's .smbsync folder.
+pub fn uninstall() -> String {
+    stop_others();
+    reg(&["delete", RUN_KEY, "/v", RUN_NAME, "/f"]);
+    reg(&["delete", UNINSTALL_KEY, "/f"]);
+    let dir = install_dir();
+    // This program may be the installed copy, which can't delete itself while running: a short-lived
+    // cmd removes the folder after we exit.
+    if dir.join(EXE_NAME).exists() {
+        let _ = hidden(Command::new("cmd"))
+            .args(["/C", "ping", "-n", "3", "127.0.0.1", ">nul", "&", "rmdir", "/S", "/Q"])
+            .arg(&dir)
+            .spawn();
+    }
+    "Uninstalled. It no longer runs or starts with Windows.\nVideo copies already made stay in each backup's hidden .smbsync folder.".into()
+}
 
 /// Shared by the console and background programs. Returns the process exit code.
 pub fn cli(args: &[String], console: bool) -> i32 {
     let mut config: Option<PathBuf> = None;
-    let (mut once, mut dry) = (false, false);
+    let (mut once, mut dry, mut inst, mut uninst) = (false, false, false, false);
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--config" => config = it.next().map(PathBuf::from),
             "--once" => once = true,
             "--dry-run" => dry = true,
+            "--install" => inst = true,
+            "--background" => {}
+            "--uninstall" => uninst = true,
             _ => {
                 if console {
                     println!("{USAGE}");
@@ -816,77 +1146,120 @@ pub fn cli(args: &[String], console: bool) -> i32 {
             }
         }
     }
-    let config = config.unwrap_or_else(|| {
-        std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("shrinker.ini"))).unwrap_or_else(|| "shrinker.ini".into())
-    });
+    let err_file = exe_dir().join("shrinker-error.txt");
     let fail = |msg: String| {
         if console {
             eprintln!("error: {msg}");
         }
         // Without a console the only place to report is a file next to the program.
-        let _ = fs::write(config.with_file_name("shrinker-error.txt"), format!("{} {msg}\n", stamp()));
+        let _ = fs::write(&err_file, format!("{} {msg}\n", stamp()));
         1
     };
-    let text = match fs::read_to_string(&config) {
-        Ok(t) => t,
-        Err(e) => return fail(format!("can't read config {}: {e}\n\n{USAGE}", config.display())),
+    // The config file is optional; a missing default one is fine, a missing named one is not.
+    let path = config.clone().unwrap_or_else(|| exe_dir().join("shrinker.ini"));
+    let cfg = match fs::read_to_string(&path) {
+        Ok(t) => match parse_config(&t) {
+            Ok(c) => c,
+            Err(e) => return fail(format!("{}: {e}", path.display())),
+        },
+        Err(_) if config.is_none() => Config::default(),
+        Err(e) => return fail(format!("can't read {}: {e}", path.display())),
     };
-    let cfg = match parse_config(&text) {
-        Ok(c) => c,
-        Err(e) => return fail(e),
-    };
-    let (src, out) = match check_paths(&cfg) {
-        Ok(p) => p,
-        Err(e) => return fail(e),
-    };
-    let _lock = match lock(&out) {
+    let mut cfg = cfg;
+    tools(&mut cfg);
+    if uninst {
+        println!("{}", uninstall());
+        return 0;
+    }
+    if inst {
+        return match install(&cfg) {
+            Ok(m) => {
+                println!("{m}");
+                0
+            }
+            Err(e) => fail(e),
+        };
+    }
+    // One shrinker per PC.
+    let _instance = match lock(&std::env::temp_dir().join("smbsync-shrinker")) {
         Ok(l) => l,
         Err(e) => return fail(e),
     };
-    let log_path = out.join(STATE_DIR).join("shrinker.log");
+    if let Err(e) = has_nvenc(&cfg) {
+        return fail(e);
+    }
+    let _ = fs::remove_file(&err_file);
+
     let live = live::Live::default();
     live.update(|s| {
         s.state = "starting".into();
         s.interval_minutes = cfg.interval_minutes;
-        s.totals = totals(&load_manifest(&manifest_path(&out)));
     });
-    if !dry {
-        live::start_writer(live.clone(), out.clone());
-    }
-    let mut log = |msg: &str| {
-        live.line(msg);
-        let line = format!("{} {msg}", stamp());
-        if console {
-            println!("{line}");
-        }
-        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&log_path) {
-            let _ = writeln!(f, "{line}");
-        }
-    };
+    let mut writer_started = false;
     let plain = |p: &Path| p.display().to_string().trim_start_matches(r"\\?\").to_string();
-    log(&format!("start: {} -> {}{}", plain(&src), plain(&out), if dry { " (dry run)" } else { "" }));
     let stop = || false;
     loop {
-        let res = {
-            let mut ctx = Ctx { cfg: &cfg, src: src.clone(), out: out.clone(), log: &mut log, stop: &stop, live: Some(&live) };
-            run_once(&mut ctx, dry)
+        let folders = match backup_folders(&cfg) {
+            Ok(f) => f,
+            Err(e) => return fail(e),
         };
-        match res {
-            Ok(s) if dry => {
-                for r in &s.to_do {
-                    log(&format!("would process {r}"));
-                }
-                log(&format!("dry run: {} to process, {} still arriving", s.to_do.len(), s.waiting));
+        live.set_targets(
+            folders
+                .iter()
+                .map(|l| live::Target { status: l.status.clone(), totals: totals(&load_manifest(&manifest_path(&l.state))) })
+                .collect(),
+        );
+        if !dry && !writer_started {
+            if let Some(first) = folders.first() {
+                live::start_writer(live.clone(), first.src.clone());
+                writer_started = true;
             }
-            Ok(s) => {
-                if s.shrunk + s.kept + s.failed > 0 || once {
-                    log(&format!(
-                        "pass done: {} shrunk (saved {:.1} MB), {} kept as is, {} failed, {} waiting",
-                        s.shrunk, s.saved_bytes as f64 / 1e6, s.kept, s.failed, s.waiting
-                    ));
+        }
+        if folders.is_empty() && console {
+            println!("{} no photo backup folders found on this PC's shared folders yet", stamp());
+        }
+        for l in &folders {
+            let Ok(_folder_lock) = lock(&l.state) else { continue };
+            let log_path = l.state.join("shrinker.log");
+            let mut log = |msg: &str| {
+                live.line(msg);
+                let line = format!("{} {msg}", stamp());
+                if console {
+                    println!("{line}");
                 }
+                if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+                    let _ = writeln!(f, "{line}");
+                }
+            };
+            if once || dry {
+                log(&format!("pass over {}{}", plain(&l.src), if dry { " (dry run)" } else { "" }));
             }
-            Err(e) => log(&format!("pass failed: {e}")),
+            live.set_current(Some(&l.status));
+            let res = {
+                let mut ctx = Ctx {
+                    cfg: &cfg, src: l.src.clone(), out: l.copies.clone(), state: l.state.clone(), status: l.status.clone(),
+                    log: &mut log, stop: &stop, live: Some(&live),
+                };
+                run_once(&mut ctx, dry)
+            };
+            live.set_current(None);
+            match res {
+                Ok(s) if dry => {
+                    for r in &s.to_do {
+                        log(&format!("would process {r}"));
+                    }
+                    log(&format!("dry run: {} to process, {} still arriving", s.to_do.len(), s.waiting));
+                }
+                Ok(s) => {
+                    if s.shrunk + s.kept + s.failed > 0 || once {
+                        log(&format!(
+                            "pass done: {} shrunk (saved {:.1} MB), {} kept as is, {} failed, {} waiting",
+                            s.shrunk, s.saved_bytes as f64 / 1e6, s.kept, s.failed, s.waiting
+                        ));
+                    }
+                }
+                Err(e) => log(&format!("pass failed: {e}")),
+            }
         }
         if once || dry {
             // Let the phone see the final state of a one-off pass.
@@ -895,7 +1268,9 @@ pub fn cli(args: &[String], console: bool) -> i32 {
                 s.next_scan = 0;
             });
             if once {
-                std::thread::sleep(Duration::from_secs(3));
+                for (p, s) in live.files() {
+                    live::write_status(&p, &s);
+                }
             }
             return 0;
         }
