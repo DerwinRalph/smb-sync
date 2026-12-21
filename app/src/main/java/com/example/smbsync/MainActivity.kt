@@ -182,7 +182,8 @@ private enum class Tab(val label: String, val icon: ImageVector) {
 
 @Composable
 private fun App(hasStorage: Boolean, grantStorage: () -> Unit, hasLan: Boolean, grantLan: () -> Unit) {
-    var tab by rememberSaveable { mutableStateOf(Tab.FOLDERS) }
+    // Photos opens first; the page survives opening an edit or log screen and coming back.
+    var page by rememberSaveable { mutableStateOf(Tab.PHOTOS.ordinal) }
     var screen by remember { mutableStateOf<Screen>(Screen.Home) }
     BackHandler(screen != Screen.Home) { screen = Screen.Home }
     // Edit and log screens open full screen, like before; going back returns to the tab they came from.
@@ -191,12 +192,16 @@ private fun App(hasStorage: Boolean, grantStorage: () -> Unit, hasLan: Boolean, 
         is Screen.Log -> return LogScreen(s.id) { screen = Screen.Home }
         Screen.Home -> {}
     }
+    val pager = androidx.compose.foundation.pager.rememberPagerState(initialPage = page) { Tab.entries.size }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(pager.currentPage) { page = pager.currentPage }
     Scaffold(
         bottomBar = {
             NavigationBar {
                 Tab.entries.forEach { t ->
                     NavigationBarItem(
-                        selected = tab == t, onClick = { tab = t },
+                        selected = pager.currentPage == t.ordinal,
+                        onClick = { scope.launch { pager.animateScrollToPage(t.ordinal) } },
                         icon = { Icon(t.icon, null) }, label = { Text(t.label) },
                     )
                 }
@@ -204,9 +209,12 @@ private fun App(hasStorage: Boolean, grantStorage: () -> Unit, hasLan: Boolean, 
         },
         contentWindowInsets = WindowInsets(0),
     ) { pad ->
-        Box(Modifier.fillMaxSize().padding(pad).consumeWindowInsets(pad)) {
-            when (tab) {
-                Tab.PHOTOS -> PhotosScreen(hasStorage, grantStorage, { tab = Tab.SETTINGS }, { screen = Screen.Log(PHOTOS_ID) })
+        // Swipe left and right between the tabs.
+        androidx.compose.foundation.pager.HorizontalPager(
+            pager, Modifier.fillMaxSize().padding(pad).consumeWindowInsets(pad), beyondViewportPageCount = 1,
+        ) { i ->
+            when (Tab.entries[i]) {
+                Tab.PHOTOS -> PhotosScreen(hasStorage, grantStorage, { scope.launch { pager.animateScrollToPage(Tab.SETTINGS.ordinal) } }, { screen = Screen.Log(PHOTOS_ID) })
                 Tab.FOLDERS -> HomeScreen(hasStorage, grantStorage, hasLan, grantLan, { screen = Screen.Edit(it) }, { screen = Screen.Log(it) })
                 Tab.SETTINGS -> SettingsScreen { screen = Screen.Log(null) }
             }
@@ -329,15 +337,14 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
             if (!hasStorage) Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
                 Column(Modifier.padding(16.dp)) {
                     Text("Storage permission needed", fontWeight = FontWeight.Bold)
-                    Text("To read your photos, allow \"All files access\" for SMB Sync.")
+                    Text("Allow \"All files access\" to read your photos.")
                     Spacer(Modifier.height(8.dp))
                     Button(onClick = grantStorage) { Text("Open settings") }
                 }
             }
             if (!pcReady) Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
                 Column(Modifier.padding(16.dp)) {
-                    Text("First, save your PC", fontWeight = FontWeight.Bold)
-                    Text("Photo backup goes to the PC saved in Settings (address, share and login).")
+                    Text("No PC saved", fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(8.dp))
                     Button(onClick = openSettings) { Text("Open Settings") }
                 }
@@ -348,8 +355,7 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("Photo backup", style = MaterialTheme.typography.titleLarge)
-                            Text(if (on) "On" else "Off", style = MaterialTheme.typography.labelLarge,
-                                color = if (on) MaterialTheme.colorScheme.primary else dim)
+                            Text("Full quality, to your PC", style = small, color = dim)
                         }
                         if (busy) {
                             CircularProgressIndicator(Modifier.height(20.dp).width(20.dp), strokeWidth = 2.dp)
@@ -357,15 +363,10 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
                         }
                         Switch(on, { if (it) turnOn() else turnOff() }, enabled = pcReady && hasStorage && !busy)
                     }
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        "Copies new photos and videos to your PC at full quality. Nothing on the phone is changed.",
-                        style = small, color = dim,
-                    )
                     Spacer(Modifier.height(12.dp))
-                    FolderLine("From this phone", ps.phoneFolder.removePrefix(storageRoot).trim('/').ifEmpty { "whole phone" }) { pickPhone = true }
+                    FolderLine("Phone folder", ps.phoneFolder.removePrefix(storageRoot).trim('/').ifEmpty { "whole phone" }) { pickPhone = true }
                     FolderLine(
-                        "To the PC",
+                        "PC folder",
                         "\\\\" + settings.pc.host + "\\" + cleanShare(settings.pc.share) +
                             (if (ps.pcFolder.isBlank()) "" else "\\" + ps.pcFolder.replace('/', '\\')),
                         enabled = pcReady,
@@ -378,7 +379,7 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
                             "${ps.lastResult} · ${DateUtils.getRelativeTimeSpanString(ps.lastRun)}",
                             style = small, color = if (ps.lastOk) dim else MaterialTheme.colorScheme.error,
                         )
-                        else Text("Starting the first backup…", style = small, color = dim)
+                        else Text("Starting…", style = small, color = dim)
                         Spacer(Modifier.height(8.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (progress != null) OutlinedButton(onClick = { Scheduler.stop(ctx, PHOTOS_ID) }) { Text("Stop") }
@@ -394,17 +395,10 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text("Shrink videos", style = MaterialTheme.typography.titleMedium)
-                                Text(if (ps.shrinkVideos) "On" else "Off", style = MaterialTheme.typography.labelLarge,
-                                    color = if (ps.shrinkVideos) MaterialTheme.colorScheme.primary else dim)
+                                Text("1080p copies, made on your PC", style = small, color = dim)
                             }
                             Switch(ps.shrinkVideos, { v -> save { it.copy(shrinkVideos = v) }; tellPc() })
                         }
-                        Text(
-                            "Your PC makes small 1080p copies of the backed-up videos (HDR stays HDR). The originals stay on " +
-                                "the PC, untouched. Coming next: the phone swaps its big videos for these copies to free up space, " +
-                                "always asking first.",
-                            style = small, color = dim,
-                        )
                         if (ps.shrinkVideos) {
                             Spacer(Modifier.height(8.dp))
                             // Found automatically: the PC video shrinker writes its status into this backup's .smbsync folder.
@@ -414,18 +408,17 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
 
                     HorizontalDivider(Modifier.padding(top = 8.dp))
                     TextButton(onClick = { more = !more }, contentPadding = PaddingValues(0.dp)) {
-                        Text(if (more) "Fewer settings" else "More settings")
+                        Text(if (more) "Less" else "Options")
                     }
                     if (more) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Picker("Check for new photos", "Every " + fmtInterval(ps.intervalMin), PHOTO_INTERVALS.map { "Every " + fmtInterval(it) }) { i ->
+                            Picker("Check for new files", "Every " + fmtInterval(ps.intervalMin), PHOTO_INTERVALS.map { "Every " + fmtInterval(it) }) { i ->
                                 save { it.copy(intervalMin = PHOTO_INTERVALS[i]) }
                             }
-                            Toggle("Only on Wi-Fi", "Skip automatic backup on mobile data.", ps.wifiOnly) { v -> save { it.copy(wifiOnly = v) } }
+                            Toggle("Only on Wi-Fi", null, ps.wifiOnly) { v -> save { it.copy(wifiOnly = v) } }
                             Toggle("Only while charging", null, ps.chargingOnly) { v -> save { it.copy(chargingOnly = v) } }
-                            Text("Subfolders are included. Hidden and unfinished files (names starting with a dot) are skipped.", style = small, color = dim)
                             TextButton(onClick = { confirmForget = true }, contentPadding = PaddingValues(0.dp)) {
-                                Text("Check every file again")
+                                Text("Recheck all files")
                             }
                         }
                     }
@@ -486,18 +479,16 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
                             else "${items.size} files, ${fmtBytes(items.sumOf { it.size })} will be copied to the PC. Nothing is deleted.",
                         )
                         if (turningOn) Text(
-                            "After that, new photos and videos are backed up automatically, about every ${fmtInterval(ps.intervalMin)}" +
-                                (if (ps.wifiOnly) " on Wi-Fi." else "."),
+                            "Then automatically every ${fmtInterval(ps.intervalMin)}" + (if (ps.wifiOnly) ", on Wi-Fi." else "."),
                             style = small, color = dim,
                         )
                         val renamed = items.count { it.renamed }
                         if (renamed > 0) Text(
-                            "$renamed clash with a different file of the same name on the PC; they get a new name like \"IMG (2).jpg\" and the PC file is kept.",
+                            "$renamed have the same name as a different PC file and will be saved as \"name (2)\".",
                             style = small, color = MaterialTheme.colorScheme.error,
                         )
                         if (items.isNotEmpty()) {
                             Spacer(Modifier.height(8.dp))
-                            Text("Tap a file to open it.", style = small, color = dim)
                             LazyColumn(Modifier.height(360.dp)) {
                                 items(items.take(300), key = { it.rel }) { PreviewRow(ps.phoneFolder, it) }
                                 if (items.size > 300) item { Text("…and ${items.size - 300} more", style = small, color = dim) }
@@ -520,8 +511,8 @@ private fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSett
     }
     if (confirmForget) AlertDialog(
         onDismissRequest = { confirmForget = false },
-        title = { Text("Check every file again?") },
-        text = { Text("The next backup compares every photo with the PC again. Files already there are skipped; nothing is deleted.") },
+        title = { Text("Recheck all files?") },
+        text = { Text("The next backup compares every file with the PC again. Nothing is deleted.") },
         confirmButton = { TextButton(onClick = { PairStore.resetState(PHOTOS_ID); confirmForget = false }) { Text("Check again") } },
         dismissButton = { TextButton(onClick = { confirmForget = false }) { Text("Cancel") } },
     )
@@ -557,11 +548,7 @@ private fun SettingsScreen(onAllLogs: () -> Unit) {
             Modifier.fillMaxSize().padding(pad).imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Section("Saved PC")
-            Text(
-                "Used as the starting point when you add a folder pair. Existing pairs keep their own details.",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Section("PC")
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { Field("PC name or IP address", pc.host, "e.g. 192.168.1.20") { pc = pc.copy(host = it) } }
                 Spacer(Modifier.width(8.dp))
@@ -604,11 +591,6 @@ private fun SettingsScreen(onAllLogs: () -> Unit) {
             }
 
             Section("Speed limit")
-            Text(
-                "Caps how fast each file is sent to or received from the PC, so syncing doesn't fill your Wi-Fi. " +
-                    "Applies to every folder pair from the next file on.",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
             Picker("Upload and download", speedLimitLabel(settings.speedLimitKb), SPEED_LIMITS_KB.map(::speedLimitLabel)) { i ->
                 SettingsStore.update { it.copy(speedLimitKb = SPEED_LIMITS_KB[i]) }
             }
@@ -648,8 +630,7 @@ private fun LoginFields(username: String, password: String, onChange: (String, S
     LaunchedEffect(username, password) { if (username.isNotBlank() || password.isNotBlank()) guest = false }
     Toggle(
         "Guest (no login)",
-        if (guest) "Connects without a username. Most Windows PCs need your login instead."
-        else "Your Windows account. Leaving both blank also connects as guest.",
+        null,
         guest,
     ) {
         guest = it

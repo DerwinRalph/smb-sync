@@ -44,7 +44,7 @@ file is more than 45 s old.
 2. On the PC, double-click `SMBSyncShrinker.exe` → **Yes**. It copies itself to
    `%LOCALAPPDATA%\Programs\SMB Sync Shrinker`, starts with Windows (no admin rights, no window) and appears
    in **Settings → Apps**, where it can be uninstalled.
-3. Nothing to configure: every pass it looks through this PC's shared folders (4 levels deep) for backup
+3. Nothing to configure: every minute it looks through this PC's shared folders (4 levels deep) for backup
    folders with that marker, and skips any the phone has switched off (`"enabled": false`).
 
 Copies go to `<backup folder>\.smbsync\1080p\`, the live status to `<backup folder>\.smbsync\status.json`.
@@ -61,7 +61,7 @@ Make `shrinker.ini` next to the program (or pass `--config FILE`):
 ```ini
 source = D:\Photos and Videos\Backup
 output = D:\Photos and Videos\Backup 1080p
-interval_minutes = 10
+interval_minutes = 1
 min_age_minutes = 2
 min_saving_percent = 20
 ```

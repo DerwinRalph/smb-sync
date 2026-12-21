@@ -143,16 +143,16 @@ fun ShrinkerPanel(backup: SyncPair) {
             // The PC writes at least every 10 s; much older than that means the program isn't running.
             val stale = s != null && now - s.updated > 45_000
             val (label, color) = when {
-                s == null && missing -> "Not installed" to cs.onSurfaceVariant
+                s == null && missing -> "Waiting for PC" to cs.onSurfaceVariant
                 s == null && error != null -> "Can't reach" to cs.error
                 s == null -> "Connecting…" to cs.onSurfaceVariant
-                stale -> "Not running" to cs.error
+                stale -> "Offline" to cs.error
                 s.state == "encoding" -> "Shrinking" to Color(0xFF2E7D32)
                 s.state == "checking" || s.state == "scanning" || s.state == "starting" -> "Checking" to cs.primary
                 else -> "Idle" to cs.onSurfaceVariant
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Small video copies (on the PC)", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                Text("PC", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
                 Surface(color = color.copy(alpha = 0.15f), shape = MaterialTheme.shapes.small) {
                     Text("● $label", Modifier.padding(horizontal = 8.dp, vertical = 3.dp), color = color, style = MaterialTheme.typography.labelLarge)
                 }
@@ -161,8 +161,7 @@ fun ShrinkerPanel(backup: SyncPair) {
                 Spacer(Modifier.height(6.dp))
                 Text(
                     when {
-                        missing -> "One-time step on the PC: download SMBSyncShrinker.exe and double-click it. " +
-                            "It finds this backup by itself and makes 1080p copies of your videos."
+                        missing -> "Needs SMBSyncShrinker.exe running on the PC. It picks this folder up within a minute."
                         else -> error ?: "Reading status from the PC…"
                     },
                     style = small, color = if (error != null && !missing) cs.error else cs.onSurfaceVariant,
@@ -172,8 +171,7 @@ fun ShrinkerPanel(backup: SyncPair) {
             if (stale) {
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "Last heard from ${android.text.format.DateUtils.getRelativeTimeSpanString(s.updated)}. " +
-                        "Is the PC on and the shrinker started?",
+                    "Last seen ${android.text.format.DateUtils.getRelativeTimeSpanString(s.updated)}",
                     style = small, color = cs.error,
                 )
             } else if (s.state == "encoding" || s.state == "checking") {
@@ -186,22 +184,19 @@ fun ShrinkerPanel(backup: SyncPair) {
                 LinearProgressIndicator(progress = { s.progress.toFloat() }, modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(4.dp))
                 val bits = mutableListOf("${(s.progress * 100).toInt()}%")
-                if (s.speed > 0) bits += String.format(java.util.Locale.US, "%.1f× real time", s.speed)
                 if (s.etaSecs > 0) bits += "${fmtSecs(s.etaSecs)} left"
-                if (s.passTotal > 0) bits += "${s.queue} of ${s.passTotal} to go"
+                if (s.passTotal > 1) bits += "${s.queue} of ${s.passTotal}"
                 Text(bits.joinToString(" · "), style = small, color = cs.onSurfaceVariant)
             } else if (!stale) {
                 Spacer(Modifier.height(6.dp))
-                val next = if (s.nextScan > now) "Next check in ${fmtSecs((s.nextScan - now) / 1000)}." else ""
-                Text("Nothing to shrink right now. $next".trim(), style = small, color = cs.onSurfaceVariant)
+                Text("Up to date", style = small, color = cs.onSurfaceVariant)
             }
 
             if (s.shrunk > 0) {
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "${s.shrunk} videos shrunk: ${fmtBytes(s.originalBytes)} → ${fmtBytes(s.copyBytes)} " +
-                        "(saves ${fmtBytes(s.originalBytes - s.copyBytes)})" +
-                        (if (s.kept > 0) " · ${s.kept} kept as is" else "") +
+                    "${s.shrunk} shrunk · ${fmtBytes(s.originalBytes)} → ${fmtBytes(s.copyBytes)}" +
+                        (if (s.kept > 0) " · ${s.kept} skipped" else "") +
                         (if (s.failed > 0) " · ${s.failed} failed" else ""),
                     style = small,
                 )
@@ -209,7 +204,7 @@ fun ShrinkerPanel(backup: SyncPair) {
 
             if (!stale) {
                 androidx.compose.material3.TextButton(onClick = { details = !details }, contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)) {
-                    Text(if (details) "Hide PC details" else "PC details")
+                    Text(if (details) "Hide details" else "Details")
                 }
             }
             if (!stale && details) {

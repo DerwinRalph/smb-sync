@@ -66,7 +66,8 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
     let cfg = Config {
         source: path("source"),
         output: path("output"),
-        interval_minutes: num("interval_minutes", 10.0)?.max(1.0) as u64,
+        // Looking for new videos and marked folders is cheap; encoding only happens when there is something new.
+        interval_minutes: num("interval_minutes", 1.0)?.max(1.0) as u64,
         min_age_secs: (num("min_age_minutes", 2.0)? * 60.0).max(0.0) as u64,
         min_saving: num("min_saving_percent", 20.0)?.clamp(0.0, 90.0) / 100.0,
         ffmpeg: m.get("ffmpeg").cloned().unwrap_or_else(|| "ffmpeg".into()),
@@ -766,7 +767,7 @@ mod tests {
         assert_eq!(c.source, Some(PathBuf::from("D:\\A")));
         assert_eq!(c.output, Some(PathBuf::from("D:\\B")));
         assert_eq!(c.min_age_secs, 30);
-        assert_eq!(c.interval_minutes, 10);
+        assert_eq!(c.interval_minutes, 1);
         assert!((c.min_saving - 0.2).abs() < 1e-9);
         let d = Config::default(); // no config file at all is the normal case
         assert_eq!((d.source, d.output, d.min_age_secs), (None, None, 120));
@@ -924,7 +925,7 @@ fn stamp() -> String {
 
 const USAGE: &str = "video-shrinker: makes 1080p copies of backed-up videos. Never changes the originals.
 
-  shrinker              keep watching (one pass every 10 minutes)
+  shrinker              keep watching (looks for new videos every minute)
   shrinker --once       one pass, then exit
   shrinker --dry-run    list what a pass would do, write nothing
   shrinker --install    install SMBSyncShrinker.exe for this user and start it (same as double-clicking it)
@@ -934,7 +935,7 @@ No setup is needed: it works on every photo backup folder the SMB Sync app has s
 shared folders (they contain .smbsync\\backup.json). Copies go to <backup folder>\\.smbsync\\1080p.
 
 Optional shrinker.ini next to the program (all lines optional):
-  interval_minutes = 10
+  interval_minutes = 1
   min_age_minutes = 2
   min_saving_percent = 20
   ffmpeg = C:\\path\\to\\ffmpeg.exe
