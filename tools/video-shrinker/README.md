@@ -1,8 +1,9 @@
-# Video shrinker (photo backup step 3)
+# Video shrinker (the SMB Sync PC app)
 
-Watches the photo backup folder on the PC and makes **1080p HEVC copies** of videos in a **separate**
-folder, using the NVIDIA GPU (`hevc_nvenc`). The originals are only ever read. Step 4 lets the phone swap
-its big videos for these copies; the originals stay on the PC.
+Watches the photo backup folders on the PC and makes **1080p HEVC copies** of videos in a **separate**
+folder, using the NVIDIA GPU (`hevc_nvenc`). The originals are only ever read. The phone then swaps its big
+videos for these copies; the originals stay on the PC. It also sends files deleted on the phone to the
+Windows Recycle Bin.
 
 ## What it does with each video
 
@@ -14,7 +15,8 @@ its big videos for these copies; the originals stay on the PC.
 | Slow motion (captured above 60 fps) | left as it is |
 | Already 1080p HEVC at 12 Mbit/s or less | left as it is |
 | Names starting with a dot (Samsung `.temp-…`, `.trashed-…`) | ignored |
-| Changed in the last 2 minutes (still arriving) | waits for the next pass |
+| Changed in the last 2 minutes (still arriving) | waits, then gets another pass once old enough |
+| Listed by the phone as just copied (`.smbsync\arrived.tsv`) | no wait: the phone finished copying it |
 
 Copies keep the original's date, recording time, GPS and audio. Each copy is checked (HEVC, same length,
 at most 1080p) before it gets its real name.
@@ -32,11 +34,19 @@ The table above is the default. The phone's **Settings → Shrink videos** can c
 quality (cq 32 / 28 / 24) and the minimum saving. Results remember the settings they were made with; when the
 settings change, the affected videos are looked at again and their copies remade or removed.
 
+Copies the phone has swapped in (`.smbsync\swapped.tsv`) are deleted here and never made again.
+A `.smbsync-stop` note cancels the video being made (the half-made copy is removed); the phone's marker
+says `"paused": true` until **Resume**.
+
 ## Safety
 
 - Refuses to start if the output folder is inside the source folder, or the other way round.
-- Never writes, renames or deletes anything in the source folder. It can only delete its own half-made
-  files inside the output folder.
+- Never changes a photo or video in the source folder. The only exceptions are files the phone deleted with
+  **Sync deletions** on: the phone moves them into `.smbsync\deleted` and lists them in `deleted.tsv`; this app
+  puts each back where it was and sends it to the Recycle Bin from there (so Restore works). On drives with
+  no Recycle Bin (USB, network) they stay in `.smbsync\deleted`, and the phone deletes them after the days set.
+- Marks `.smbsync` hidden, so Windows Photos doesn't show the copies.
+- It can only delete its own files (copies, half-made files) inside the output folder.
 - Only one copy runs per output folder (lock file).
 - ffmpeg runs at below-normal priority, one video at a time.
 
