@@ -599,6 +599,7 @@ pub fn run_once(ctx: &mut Ctx, dry_run: bool) -> Result<Summary, String> {
     let swapped = read_swapped(&ctx.src);
     let arrived = read_arrived(&ctx.src);
     if !dry_run {
+        hide_app_dir(&ctx.src);
         recycle_phone_deletes(&ctx.src, &mut *ctx.log);
     }
     if !dry_run {
@@ -978,6 +979,20 @@ mod tests {
         let w = String::from_utf16(&shell_path(&p)).unwrap();
         assert!(!w.starts_with(r"\\?\") && w.chars().nth(1) == Some(':'), "{w}");
         assert!(has_recycle_bin(&p));
+    }
+
+    #[test]
+    fn app_folder_is_hidden() {
+        use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+        let t = std::env::temp_dir().join(format!("shrinktest-hide-{}", std::process::id()));
+        fs::create_dir_all(t.join(APP_DIR)).unwrap();
+        assert!(hide_app_dir(&t));
+        let mut w = shell_path(&t.join(APP_DIR));
+        w.push(0);
+        assert_ne!(unsafe { GetFileAttributesW(w.as_ptr()) } & FILE_ATTRIBUTE_HIDDEN, 0);
+        assert!(hide_app_dir(&t)); // already hidden: fine
+        assert!(!hide_app_dir(&t.join("none")));
+        fs::remove_dir_all(&t).unwrap();
     }
 
     #[test]
@@ -1816,6 +1831,7 @@ pub fn cli(args: &[String], console: bool) -> i32 {
                 } else if src.join(APP_DIR).join(MARKER).is_file() {
                     // Shrinking is off here, but deletes from the phone still go to the Recycle Bin.
                     if let Ok(l) = layout(&src, None) {
+                        hide_app_dir(&l.src);
                         let lp = l.state.join("shrinker.log");
                         recycle_phone_deletes(&l.src, &mut |m: &str| {
                             if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&lp) {
@@ -1920,6 +1936,25 @@ fn recycle_with(src: &Path, log: &mut dyn FnMut(&str), bin: &dyn Fn(&Path) -> bo
     let _ = if keep.is_empty() { fs::write(&list, "") } else { fs::write(&list, keep.join("\n") + "\n") };
     remove_empty_dirs(&src.join(APP_DIR).join("deleted"));
     n
+}
+
+/// Marks `<backup>\.smbsync` hidden, so photo apps on the PC don't show the 1080p copies or deleted files.
+/// (A leading dot hides a folder on the phone, not on Windows.) Returns whether it is hidden now.
+pub fn hide_app_dir(src: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+    let dir = src.join(APP_DIR);
+    if !dir.is_dir() {
+        return false;
+    }
+    let mut w = shell_path(&dir);
+    w.push(0);
+    unsafe {
+        let a = GetFileAttributesW(w.as_ptr());
+        if a == u32::MAX {
+            return false;
+        }
+        a & FILE_ATTRIBUTE_HIDDEN != 0 || SetFileAttributesW(w.as_ptr(), a | FILE_ATTRIBUTE_HIDDEN) != 0
+    }
 }
 
 fn remove_empty_dirs(dir: &Path) {
