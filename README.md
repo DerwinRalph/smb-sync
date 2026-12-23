@@ -1,7 +1,7 @@
 # SMB Sync
 
 Android app that backs up a phone's photos and videos to a PC and keeps folders in sync with shared
-folders on a PC over SMB (Windows file sharing), in the spirit of FolderSync. Version 2.4.
+folders on a PC over SMB (Windows file sharing), in the spirit of FolderSync. Version 2.4.2.
 
 The app has three tabs: **Photos**, **Folders** and **Settings**.
 
@@ -11,6 +11,7 @@ The app has three tabs: **Photos**, **Folders** and **Settings**.
   minutes, hours or days, at a set time, soon after new photos (Android watches, the app doesn't keep running), or only
   when started; on Wi-Fi only or while charging if you choose. **Back up now** waits for photos saved seconds ago.
 - Never overwrites: a different file with the same name on the PC is kept, the new one becomes `name (2).ext`.
+- Names Windows can't store (ending in a space or dot, `CON.jpg`) are kept under a safe name on the PC.
 - **Shrink videos** (needs the PC app in `tools/video-shrinker`): after a backup the phone asks the PC to make
   1080p HEVC copies of big videos (HDR kept), shows the progress, then swaps each video on the phone for its
   copy to free space. A video is swapped only when its SHA-256 matches the PC's original, the original is
@@ -19,7 +20,9 @@ The app has three tabs: **Photos**, **Folders** and **Settings**.
   old a video must be before it is swapped.
 - **Sync deletions** (optional): a photo deleted on the phone goes to the PC's Recycle Bin, and one deleted on
   the PC goes to the app's trash on the phone. Nothing is deleted when a side can't be read or the other copy
-  changed. If more than half of the files go at once, nothing is deleted until you confirm.
+  changed. If many files go at once (20 or more, and over half), or the PC folder has none of them left, nothing is
+  deleted until you confirm.
+- If the app is closed while it replaces a video, the next backup repairs it.
 - Shrunk videos keep what the camera wrote (model, lens, location, time zone): it is taken from the original and put
   into the small copy. **Restore video info** in Settings does the same for
   videos swapped before that existed.

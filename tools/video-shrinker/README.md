@@ -72,7 +72,8 @@ the choices; it also replaces versions before 2.4, which installed themselves.
 3. Nothing to configure: when it starts it looks through this PC's shared folders (4 levels deep) for backup
    folders with that marker, and skips any the phone has switched off (`"enabled": false`). After that it sleeps until a phone
    leaves a `.smbsync-request` note at the top of a shared folder (written after each backup that copied
-   files); Windows reports the note at once and only that backup folder is processed. Nothing runs on a timer.
+   files); Windows reports the note at once and only that backup folder is processed. Folders shared later
+   are noticed without a restart. Nothing runs on a timer.
 
 Copies go to `<backup folder>\.smbsync\1080p\`, the live status to `<backup folder>\.smbsync\status.json`.
 ffmpeg is found wherever it usually lives (next to the program, PATH, winget, Chocolatey, Scoop, `C:\ffmpeg\bin`),
@@ -88,8 +89,8 @@ cargo build --release     # only the program
 Make `shrinker.ini` next to the program (or pass `--config FILE`):
 
 ```ini
-source = D:\Photos and Videos\Backup
-output = D:\Photos and Videos\Backup 1080p
+source = D:\Photos\Backup
+output = D:\Photos\Backup 1080p
 interval_minutes = 1
 min_age_minutes = 2
 min_saving_percent = 20
