@@ -85,6 +85,21 @@ class VideoInfoTest {
     }
 
     @Test
+    fun quickTimeOriginalMakesAQuickTimeCopy() {
+        val moov = Mp4.moov(listOf(Mp4.b("\u00a9xyz", "+12")), appleMeta("com.apple.quicktime.model" to "iPhone 18 Pro"))
+        val copy = tmp(Mp4.b("ftyp", "isom\u0000\u0000\u0002\u0000isomiso2mp41") + Mp4.moov(emptyList(), null) + Mp4.b("mdat", "small"))
+        val size = copy.length()
+        assertTrue(info(tmp(Mp4.b("ftyp", "qt  \u0000\u0000\u0000\u0000qt  ") + moov))!!.putInto(copy))
+        assertEquals("qt  \u0000\u0000\u0000\u0000qt  qt  qt  ", Mp4.text(copy).substring(8, 28))
+        assertTrue(copy.length() > size)
+        assertFalse(info(tmp(Mp4.b("ftyp", "qt  \u0000\u0000\u0000\u0000qt  ") + moov))!!.putInto(copy))
+        // An MP4 original leaves the copy an MP4.
+        val mp4 = tmp(Mp4.b("ftyp", "isom\u0000\u0000\u0002\u0000isomiso2mp41") + Mp4.moov(emptyList(), null) + Mp4.b("mdat", "small"))
+        assertTrue(info(tmp(Mp4.b("ftyp", "mp42\u0000\u0000\u0000\u0000isommp42") + moov))!!.putInto(mp4))
+        assertEquals("isom", Mp4.text(mp4).substring(8, 12))
+    }
+
+    @Test
     fun nothingToDoOrNotAVideo() {
         assertNull(info(tmp("just some text, not a video at all".toByteArray())))
         val plain = tmp(Mp4.file(Mp4.b("moov", Mp4.b("mvhd", "x"))))

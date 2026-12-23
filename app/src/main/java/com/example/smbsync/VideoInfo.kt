@@ -26,7 +26,11 @@ class FileBytes(f: File) : Bytes {
  * MP4 and MOV files are nested boxes (4-byte size, 4-byte type, content). The info sits in `moov/udta`,
  * `moov/meta` and, on iPhones, `meta` inside the video track.
  */
-class VideoInfo(private val udta: List<Box>, private val meta: ByteArray?, private val trackMeta: ByteArray?) {
+class VideoInfo(
+    private val udta: List<Box>, private val meta: ByteArray?, private val trackMeta: ByteArray?,
+    /** The original says it is a QuickTime file (iPhones do); Gallery only reads Apple's entries in those. */
+    private val quickTime: Boolean = false,
+) {
     /** One box, header included. */
     class Box(val type: String, val raw: ByteArray)
 
@@ -39,6 +43,27 @@ class VideoInfo(private val udta: List<Box>, private val meta: ByteArray?, priva
      */
     fun putInto(copy: File): Boolean {
         if (isEmpty) return false
+        val added = addInfo(copy)
+        return (quickTime && markQuickTime(copy)) || added
+    }
+
+    /** Changes only the names in the file's first box, which is the same size either way. */
+    private fun markQuickTime(copy: File): Boolean = RandomAccessFile(copy, "rw").use { f ->
+        val head = ByteArray(8).also { f.readFully(it) }
+        val n = u32(head, 0).toInt()
+        if (type(head, 4) != "ftyp" || n !in 16..256 || n % 4 != 0) return false
+        val old = ByteArray(n - 8).also { f.readFully(it) }
+        val qt = "qt  ".toByteArray()
+        // Brand, version 0, then the list of compatible brands.
+        val new = qt + ByteArray(4) + ByteArray(n - 16) { qt[it % 4] }
+        if (new.contentEquals(old)) return false
+        f.seek(8)
+        f.write(new)
+        f.fd.sync()
+        true
+    }
+
+    private fun addInfo(copy: File): Boolean {
         RandomAccessFile(copy, "rw").use { f ->
             val moov = FileBytes(copy).use { topBox(it, "moov") } ?: throw IllegalStateException("no moov box")
             val old = ByteArray(moov.second.toInt()).also { f.seek(moov.first); f.readFully(it) }
@@ -112,6 +137,7 @@ class VideoInfo(private val udta: List<Box>, private val meta: ByteArray?, priva
                 udta,
                 meta,
                 track?.let { t -> children(t.raw, 8).firstOrNull { it.type == "meta" }?.raw },
+                src.size >= 12 && src.read(4, 8).let { type(it, 0) == "ftyp" && type(it, 4) == "qt  " },
             )
         }
 
