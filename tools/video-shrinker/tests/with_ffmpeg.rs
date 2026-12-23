@@ -226,3 +226,38 @@ fn stop_cancels_the_video_being_made_and_leaves_nothing_half_done() {
     assert_eq!(after, before);
     fs::remove_dir_all(&t).unwrap();
 }
+
+/// A .MOV whose sound an MP4 can't hold as it is (PCM), and which an older version failed on, gets another try.
+#[test]
+fn mov_that_failed_before_is_retried_and_keeps_its_sound() {
+    if !have_nvenc() {
+        eprintln!("skipped: ffmpeg with hevc_nvenc not found");
+        return;
+    }
+    let t: PathBuf = std::env::temp_dir().join(format!("shrinker-mov-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&t);
+    let src = t.join("Backup");
+    let mov = src.join("Camera").join("IMG_1.MOV");
+    make(&mov, "3840x2160", "hevc_nvenc", "60M", &["-c:a", "pcm_s16le"]);
+    let cfg = parse_config("min_age_minutes = 0\n").unwrap();
+    let lay = layout(&src, None).unwrap();
+    fs::create_dir_all(&lay.state).unwrap();
+    let m = fs::metadata(&mov).unwrap();
+    let old = |ver: &str| format!(
+        "{{\"rel\":\"Camera/IMG_1.MOV\",\"src_size\":{},\"src_mtime\":{},\"src_sha256\":\"x\",\"status\":\"failed\",\"reason\":\"ffmpeg\",\"at\":1{ver}}}\n",
+        m.len(), mtime_ms(&m)
+    );
+    let mut log = |m: &str| println!("{m}");
+    let stop = || false;
+    let mut pass = || run_once(&mut Ctx { cfg: &cfg, src: lay.src.clone(), out: lay.copies.clone(), log: &mut log, stop: &stop, state: lay.state.clone(), status: lay.status.clone(), settings: ShrinkSettings::default(), live: None }, false).unwrap();
+    // Failed with this same version: not tried over and over.
+    fs::write(manifest_path(&lay.state), old(&format!(",\"ver\":{ENCODER_VERSION}"))).unwrap();
+    assert_eq!(pass().shrunk, 0);
+    // Failed with an older one: tried again.
+    fs::write(manifest_path(&lay.state), old("")).unwrap();
+    let sum = pass();
+    assert_eq!((sum.shrunk, sum.failed), (1, 0));
+    let q = probe(&cfg, &lay.copies.join("Camera").join("IMG_1.MOV")).unwrap();
+    assert_eq!((q.width, q.audio), (1920, vec!["aac".to_string()]));
+    fs::remove_dir_all(&t).unwrap();
+}

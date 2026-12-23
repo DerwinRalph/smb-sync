@@ -8,6 +8,8 @@ import java.security.MessageDigest
 /** The PC video shrinker's record of every video it handled (`.smbsync/shrinker/manifest.jsonl`). */
 class ShrunkEntry(
     val rel: String, val status: String, val srcSize: Long, val srcSha: String, val outSize: Long, val outSha: String,
+    /** Why the PC left it as it is or couldn't shrink it. */
+    val reason: String = "",
 )
 
 private fun jsonString(line: String, key: String): String? {
@@ -44,10 +46,61 @@ fun parseManifest(text: String): Map<String, ShrunkEntry> {
         val rel = jsonString(l, "rel") ?: return@forEach
         m[rel] = ShrunkEntry(
             rel, jsonString(l, "status") ?: "", jsonLong(l, "src_size"), jsonString(l, "src_sha256") ?: "",
-            jsonLong(l, "out_size"), jsonString(l, "out_sha256") ?: "",
+            jsonLong(l, "out_size"), jsonString(l, "out_sha256") ?: "", jsonString(l, "reason") ?: "",
         )
     }
     return m
+}
+
+private val VIDEO_EXT = setOf("mp4", "mov", "m4v", "3gp", "mkv") // the ones the PC looks at
+
+/** Backed-up videos still at full size on the phone, by what is holding them up. */
+class ShrinkLeft(
+    /** The PC hasn't looked at these yet. */
+    val waiting: List<String>,
+    /** The PC tried and couldn't. */
+    val failed: List<String>,
+    /** The small copy is ready, but the video is newer than the "replace videos" age. */
+    val tooNew: List<String>,
+) {
+    fun summary(pcSilent: Boolean, afterDays: Int): String {
+        fun n(l: List<String>) = "${l.size} video${if (l.size == 1) "" else "s"}"
+        val parts = ArrayList<String>()
+        if (waiting.isNotEmpty()) parts += "${n(waiting)} not shrunk yet" + if (pcSilent) ": the PC app isn't running" else ""
+        if (failed.isNotEmpty()) parts += "${n(failed)} couldn't be shrunk"
+        if (tooNew.isNotEmpty()) parts += "${n(tooNew)} will be replaced after $afterDays days"
+        return parts.joinToString(" · ")
+    }
+}
+
+/**
+ * Checks every video the backup knows ([stateFile]) that is still the original on the phone against the PC's
+ * [manifest]. Videos the PC decided to leave alone (slow motion, already small) don't count, nor do those
+ * stored on the PC under another name, which are never swapped.
+ */
+fun shrinkLeft(root: File, stateFile: File, manifest: Map<String, ShrunkEntry>, minAgeDays: Int, now: Long): ShrinkLeft {
+    val known = LinkedHashMap<String, Long>()
+    if (stateFile.exists()) stateFile.forEachLine { l ->
+        val p = l.split('\t')
+        val size = p.getOrNull(1)?.toLongOrNull()
+        if (size == null || p[0].substringAfterLast('.', "").lowercase() !in VIDEO_EXT) return@forEachLine
+        if ((p.getOrNull(3)?.ifEmpty { null } ?: p[0]) == p[0]) known[p[0]] = size else known.remove(p[0])
+    }
+    val waiting = ArrayList<String>()
+    val failed = ArrayList<String>()
+    val tooNew = ArrayList<String>()
+    val cutoff = now - minAgeDays * 86_400_000L
+    for ((rel, size) in known) {
+        val f = File(root, rel)
+        if (!f.isFile || f.length() != size) continue // gone, or already the small copy
+        val e = manifest[rel]
+        when {
+            e == null || e.srcSize != size -> waiting += rel
+            e.status == "failed" -> failed += rel
+            e.status == "shrunk" && f.lastModified() > cutoff -> tooNew += rel
+        }
+    }
+    return ShrinkLeft(waiting, failed, tooNew)
 }
 
 fun sha256(f: File): String {
@@ -196,7 +249,7 @@ class VideoSwap(
     private val minAgeDays: Int = 30,
     private val scanned: (File) -> Unit = {},
 ) {
-    private fun manifest(): Map<String, ShrunkEntry> {
+    fun manifest(): Map<String, ShrunkEntry> {
         if (!pc.isConnected) pc.connect()
         val buf = ByteArrayOutputStream()
         try {

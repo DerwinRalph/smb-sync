@@ -287,6 +287,8 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             val swaps = ledger.all()
             var swap: SwapResult? = null
             var dels: DeleteResult? = null
+            var left: ShrinkLeft? = null
+            var pcSilent = false
             val r = Smb(ps.target(settings.pc), { SettingsStore.settings.value.uploadLimitBytes }).use { smb ->
                 // Two-way deletes first, so a file deleted on one side isn't copied back from the other.
                 if (ps.syncDeletes) {
@@ -323,17 +325,23 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                 // Free up space: swap old videos for the PC's small copies (only after the user confirmed it).
                 val cur = SettingsStore.settings.value.photos
                 if (cur.freeSpace && cur.shrinkVideos) {
-                    // Videos just arrived: ask the PC to shrink them and wait, so one run does both.
-                    if (backup.sent > 0 && !cur.shrinkPaused) {
-                        askPcToShrink(settings, ps, logger)
-                        waitForShrinker(smb, logger)
-                    }
                     val swapStart = System.currentTimeMillis()
-                    swap = VideoSwap(
+                    val swapper = VideoSwap(
                         java.io.File(cur.phoneFolder), smb, ledger, swapTrash(), logger::add,
                         { p -> SyncStatus.set(PHOTOS_ID, p) }, { isStopped }, minAgeDays = cur.swapAfterDays,
                         scanned = { f -> scan(f.path) },
-                    ).run()
+                    )
+                    fun stillBig() = shrinkLeft(
+                        java.io.File(cur.phoneFolder), PairStore.stateFile(PHOTOS_ID), swapper.manifest(), cur.swapAfterDays, System.currentTimeMillis(),
+                    )
+                    // Videos the PC hasn't handled (just sent, or left from a time its app wasn't running):
+                    // ask it to shrink them and wait, so one run does both.
+                    if (!cur.shrinkPaused && stillBig().waiting.isNotEmpty()) {
+                        askPcToShrink(settings, ps, logger)
+                        pcSilent = !waitForShrinker(smb, logger)
+                    }
+                    swap = swapper.run()
+                    left = stillBig()
                     // Tell the PC which copies are on the phone now, so it can delete them.
                     if (swap!!.swapped > 0) {
                         SettingsStore.update { it.copy(photos = it.photos.copy(lastSwapRun = swapStart)) }
@@ -350,6 +358,10 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             msg = r.summary() + (swap?.takeIf { it.swapped > 0 }?.let { " · " + it.summary() } ?: "") +
                 (dels?.summary()?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: "")
             if ((dels?.errors?.size ?: 0) > 0) ok = false
+            left?.let { l ->
+                l.summary(pcSilent, SettingsStore.settings.value.photos.swapAfterDays).takeIf { it.isNotEmpty() }?.let { msg += " · $it" }
+                l.failed.take(20).forEach { logger.add(LogType.INFO, "The PC couldn't shrink $it") }
+            }
             // New files on the PC, or copies the phone has now (the PC deletes those): tell it straight away.
             val alreadyAsked = r.sent > 0 && SettingsStore.settings.value.photos.freeSpace
             val p = SettingsStore.settings.value.photos
@@ -399,9 +411,9 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
     /**
      * Waits until the PC video shrinker has finished with the videos just backed up, showing its progress on
      * the backup card. Gives up after 30 s if it never starts (PC app not installed or not running), if its
-     * status goes quiet for a minute, or after 2 hours.
+     * status goes quiet for a minute, or after 2 hours. False only if the PC app never answered at all.
      */
-    private fun waitForShrinker(smb: Smb, logger: SyncLog) {
+    private fun waitForShrinker(smb: Smb, logger: SyncLog): Boolean {
         fun read(): ShrinkerStatus? = try {
             val buf = java.io.ByteArrayOutputStream()
             smb.download(SHRINKER_STATUS, buf, {}, { isStopped })
@@ -412,12 +424,14 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
         val first = read()?.updated ?: -1L
         val start = System.currentTimeMillis()
         var seenWork = false
+        var answered = false
         var lastSeen = start
         SyncStatus.set(PHOTOS_ID, Progress("Waiting for the PC to shrink the new videos…"))
         while (!isStopped) {
             Thread.sleep(2000)
             val now = System.currentTimeMillis()
             val s = read()
+            if (s != null && s.updated != first) answered = true
             if (s != null && s.working) {
                 if (s.updated != first) lastSeen = now
                 seenWork = true
@@ -428,16 +442,18 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                 ))
                 if (now - lastSeen > 60_000) {
                     logger.add(LogType.INFO, "The PC stopped reporting; freeing up what is ready")
-                    return
+                    return answered
                 }
             } else if (s != null && s.state == "idle" && (seenWork || s.updated != first)) {
-                return // that pass is done
+                return true // that pass is done
             } else if (!seenWork && now - start > 30_000) {
-                logger.add(LogType.INFO, "The PC didn't start shrinking; freeing up what is ready")
-                return
+                logger.add(LogType.INFO, if (answered) "The PC didn't start shrinking; freeing up what is ready"
+                else "The PC app isn't running: sign in to the PC, or install SMBSyncShrinker.exe on it")
+                return answered
             }
-            if (now - start > 2 * 3_600_000L) return
+            if (now - start > 2 * 3_600_000L) return answered
         }
+        return true
     }
 
     private fun runSync(pair: SyncPair, manual: Boolean, foreground: Boolean) {

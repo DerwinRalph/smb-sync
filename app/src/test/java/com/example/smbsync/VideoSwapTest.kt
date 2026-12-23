@@ -36,6 +36,48 @@ private class ReadOnlyPc(private val dir: File) : Remote {
     override fun close() { isConnected = false }
 }
 
+class ShrinkLeftTest {
+    private val day = 86_400_000L
+    private val now = 1_800_000_000_000L
+
+    @Test
+    fun findsVideosStillBigOnThePhone() {
+        val t = java.nio.file.Files.createTempDirectory("shrinkleft").toFile()
+        try {
+            val state = java.io.File(t, "state.tsv")
+            fun video(rel: String, size: Int = 100, ageDays: Int = 60, target: String = rel, onPhone: Int = size) {
+                java.io.File(t, rel).apply { parentFile!!.mkdirs(); writeBytes(ByteArray(onPhone)); setLastModified(now - ageDays * day) }
+                state.appendText("$rel\t$size\t1\t$target\n")
+            }
+            fun e(rel: String, status: String, size: Long = 100) = rel to ShrunkEntry(rel, status, size, "s", 10, "o")
+            video("Camera/new.MOV")
+            video("Camera/failed.MOV")
+            video("Camera/slow.mp4")
+            video("Camera/recent.mp4", ageDays = 2)
+            video("Camera/swapped.mp4", onPhone = 10)
+            video("Camera/renamed.mp4", target = "Camera/renamed (2).mp4")
+            video("Camera/photo.jpg")
+            video("Camera/replaced.mp4")
+            state.appendText("Camera/deleted.mp4\t100\t1\tCamera/deleted.mp4\n")
+            val m = mapOf(
+                e("Camera/failed.MOV", "failed"), e("Camera/slow.mp4", "keep"), e("Camera/recent.mp4", "shrunk"),
+                e("Camera/swapped.mp4", "shrunk"), e("Camera/replaced.mp4", "shrunk", size = 55), // about an older file by that name
+            )
+            val l = shrinkLeft(t, state, m, 30, now)
+            assertEquals(listOf("Camera/new.MOV", "Camera/replaced.mp4"), l.waiting)
+            assertEquals(listOf("Camera/failed.MOV"), l.failed)
+            assertEquals(listOf("Camera/recent.mp4"), l.tooNew)
+            assertEquals(
+                "2 videos not shrunk yet: the PC app isn't running · 1 video couldn't be shrunk · 1 video will be replaced after 30 days",
+                l.summary(true, 30),
+            )
+            assertEquals("", ShrinkLeft(emptyList(), emptyList(), emptyList()).summary(true, 30))
+        } finally {
+            t.deleteRecursively()
+        }
+    }
+}
+
 class VideoSwapTest {
     private lateinit var tmp: File
     private lateinit var phone: File

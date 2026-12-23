@@ -18,7 +18,9 @@ Windows Recycle Bin.
 | Changed in the last 2 minutes (still arriving) | waits, then gets another pass once old enough |
 | Listed by the phone as just copied (`.smbsync\arrived.tsv`) | no wait: the phone finished copying it |
 
-Copies keep the original's date, recording time, GPS and audio. Each copy is checked (HEVC, same length,
+Copies keep the original's date, recording time, GPS and audio. Sound an MP4 can't hold (PCM) becomes AAC; the extra
+spatial-audio track of iPhone videos is left out (the normal track is kept). A video that failed is tried again
+once a newer version of this app can handle more. Each copy is checked (HEVC, same length,
 at most 1080p) before it gets its real name.
 
 `output\.shrinker\manifest.jsonl` has one line per video: the original's size, time and **SHA-256**, the

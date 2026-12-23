@@ -244,6 +244,8 @@ pub struct Probe {
     pub capture_fps: Option<f64>,
     pub duration: f64,
     pub bitrate: Option<u64>,
+    /// Codec of each audio track, in order ("" if ffprobe doesn't know it).
+    pub audio: Vec<String>,
 }
 
 pub fn parse_probe(json: &str) -> Result<Probe, String> {
@@ -265,6 +267,11 @@ pub fn parse_probe(json: &str) -> Result<Probe, String> {
         capture_fps: tag("com.android.capture.fps").and_then(|s| s.parse().ok()),
         duration: fmt["duration"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0.0),
         bitrate: fmt["bit_rate"].as_str().and_then(|s| s.parse().ok()),
+        audio: streams
+            .iter()
+            .filter(|s| s["codec_type"] == "audio")
+            .map(|s| s["codec_name"].as_str().unwrap_or("").to_string())
+            .collect(),
     })
 }
 
@@ -440,6 +447,9 @@ pub struct Entry {
     /// The settings used ([`ShrinkSettings::key`]); empty = the defaults.
     #[serde(default)]
     pub key: String,
+    /// [`ENCODER_VERSION`] when it was handled (0 = before that was recorded).
+    #[serde(default)]
+    pub ver: u32,
 }
 
 pub fn manifest_path(state: &Path) -> PathBuf {
@@ -467,10 +477,38 @@ pub fn append_manifest(path: &Path, e: &Entry) -> std::io::Result<()> {
 
 // ------------------------------------------------------------------ encoding
 
+/// Raised when the encoder learns to handle more videos: ones that failed before get another try.
+pub const ENCODER_VERSION: u32 = 2;
+
+/// Which audio tracks go into the copy, and how. Tracks an MP4 can hold are copied untouched, others (like
+/// PCM) become AAC. Apple's spatial audio (`apple_apac`, an extra track next to the normal AAC one on
+/// iPhones) can't be stored or converted, so it is left out; it stays in the original. An error if that
+/// would leave a video that has sound without any.
+pub fn audio_args(audio: &[String]) -> Result<Vec<String>, String> {
+    let mut a: Vec<String> = Vec::new();
+    let mut n = 0;
+    for (i, codec) in audio.iter().enumerate() {
+        let how: &[&str] = match codec.as_str() {
+            "apple_apac" | "" | "unknown" | "none" => continue,
+            "aac" | "mp3" | "ac3" | "eac3" | "alac" | "opus" | "flac" => &["copy"],
+            _ => &["aac", "256k"],
+        };
+        a.extend(["-map".to_string(), format!("0:a:{i}"), format!("-c:a:{n}"), how[0].into()]);
+        if let Some(rate) = how.get(1) {
+            a.extend([format!("-b:a:{n}"), rate.to_string()]);
+        }
+        n += 1;
+    }
+    if n == 0 && !audio.is_empty() {
+        return Err(format!("its sound ({}) can't be copied", audio.join(", ")));
+    }
+    Ok(a)
+}
+
 /// The command tested on the real library (see the plan): HEVC on the GPU, at most `target` pixels on the
-/// short side, audio copied untouched, metadata (date, GPS) kept. HDR copies are 10-bit Main10 with the
+/// short side, `audio` from [`audio_args`], metadata (date, GPS) kept. HDR copies are 10-bit Main10 with the
 /// BT.2020 / HDR tags set on the frames (hevc_nvenc ignores -color_trc); ToSdr tone-maps to BT.709.
-pub fn ffmpeg_args(input: &Path, output: &Path, gpu_decode: bool, mode: &Mode, target: u32, cq: u32) -> Vec<String> {
+pub fn ffmpeg_args(input: &Path, output: &Path, gpu_decode: bool, mode: &Mode, target: u32, cq: u32, audio: &[String]) -> Vec<String> {
     let mut a: Vec<String> = vec!["-y".into(), "-hide_banner".into(), "-loglevel".into(), "error".into()];
     if gpu_decode {
         a.extend(["-hwaccel".into(), "cuda".into()]);
@@ -487,7 +525,7 @@ pub fn ffmpeg_args(input: &Path, output: &Path, gpu_decode: bool, mode: &Mode, t
     };
     let cq = cq.to_string();
     for s in [
-        "-map", "0:v:0", "-map", "0:a?", "-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", &cq, "-b:v", "0",
+        "-map", "0:v:0", "-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", &cq, "-b:v", "0",
         "-maxrate", "12M", "-bufsize", "24M", "-vf", &vf,
     ] {
         a.push(s.into());
@@ -495,7 +533,8 @@ pub fn ffmpeg_args(input: &Path, output: &Path, gpu_decode: bool, mode: &Mode, t
     if matches!(mode, Mode::Hdr(_)) {
         a.extend(["-pix_fmt", "p010le", "-profile:v", "main10"].map(String::from));
     }
-    for s in ["-tag:v", "hvc1", "-c:a", "copy", "-map_metadata", "0", "-movflags", "+faststart", "-f", "mp4"] {
+    a.extend(audio.iter().cloned());
+    for s in ["-tag:v", "hvc1", "-map_metadata", "0", "-movflags", "+faststart", "-f", "mp4"] {
         a.push(s.into());
     }
     a.push(output.to_string_lossy().into());
@@ -617,7 +656,8 @@ pub fn run_once(ctx: &mut Ctx, dry_run: bool) -> Result<Summary, String> {
             continue;
         }
         if let Some(e) = done.get(&f.rel) {
-            if e.src_size == f.size && e.src_mtime == f.mtime && e.key == ctx.settings.key() {
+            let retry = e.status == "failed" && e.ver < ENCODER_VERSION;
+            if !retry && e.src_size == f.size && e.src_mtime == f.mtime && e.key == ctx.settings.key() {
                 continue; // already handled this exact version with these settings
             }
         }
@@ -748,7 +788,8 @@ fn run_ffmpeg(ctx: &mut Ctx, args: Vec<String>, seconds: f64) -> Result<(), Stri
     if status.success() {
         Ok(())
     } else {
-        Err(err.lines().last().unwrap_or("ffmpeg failed").to_string())
+        // The first line is the cause; the later ones only follow from it.
+        Err(err.lines().find(|l| !l.trim().is_empty()).unwrap_or("ffmpeg failed").to_string())
     }
 }
 
@@ -765,6 +806,7 @@ fn process(ctx: &mut Ctx, f: &Found) -> Option<Entry> {
         reason: String::new(),
         at: now_ms(),
         key: ctx.settings.key(),
+        ver: ENCODER_VERSION,
     };
     let target = ctx.out.join(f.rel.replace('/', std::path::MAIN_SEPARATOR_STR));
     // A copy made earlier with other settings no longer counts.
@@ -806,6 +848,14 @@ fn process(ctx: &mut Ctx, f: &Found) -> Option<Entry> {
         Mode::Sdr => "",
     };
 
+    let audio = match audio_args(&p.audio) {
+        Ok(a) => a,
+        Err(e) => {
+            entry.reason = e;
+            (ctx.log)(&format!("failed {}: {}", f.rel, entry.reason));
+            return Some(entry);
+        }
+    };
     let dir = target.parent().unwrap().to_path_buf();
     if let Err(e) = fs::create_dir_all(&dir) {
         entry.reason = format!("can't create {}: {e}", dir.display());
@@ -826,7 +876,7 @@ fn process(ctx: &mut Ctx, f: &Found) -> Option<Entry> {
     let mut err = String::new();
     let mut ok = false;
     for gpu_decode in [true, false] {
-        match run_ffmpeg(ctx, ffmpeg_args(&f.path, &tmp, gpu_decode, &mode, settings.target, settings.cq), p.duration) {
+        match run_ffmpeg(ctx, ffmpeg_args(&f.path, &tmp, gpu_decode, &mode, settings.target, settings.cq, &audio), p.duration) {
             Ok(()) => {
                 ok = true;
                 break;
@@ -993,6 +1043,18 @@ mod tests {
         assert!(hide_app_dir(&t)); // already hidden: fine
         assert!(!hide_app_dir(&t.join("none")));
         fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn audio_tracks() {
+        let f = |c: &[&str]| audio_args(&c.iter().map(|x| x.to_string()).collect::<Vec<_>>()).map(|a| a.join(" "));
+        assert_eq!(f(&["aac"]).unwrap(), "-map 0:a:0 -c:a:0 copy");
+        // iPhone: normal sound plus spatial audio, in either order.
+        assert_eq!(f(&["aac", "apple_apac"]).unwrap(), "-map 0:a:0 -c:a:0 copy");
+        assert_eq!(f(&["", "aac"]).unwrap(), "-map 0:a:1 -c:a:0 copy");
+        assert_eq!(f(&["pcm_s16le"]).unwrap(), "-map 0:a:0 -c:a:0 aac -b:a:0 256k");
+        assert_eq!(f(&[]).unwrap(), ""); // no sound to begin with
+        assert!(f(&["apple_apac"]).is_err()); // never silently mute a video
     }
 
     #[test]
@@ -1234,7 +1296,7 @@ mod tests {
         let m = manifest_path(&t);
         let mut e = Entry {
             rel: "Camera/a.mp4".into(), src_size: 10, src_mtime: 5, src_sha256: "ab".into(), status: "failed".into(),
-            out_size: 0, out_sha256: String::new(), reason: "x".into(), at: 1, key: String::new(),
+            out_size: 0, out_sha256: String::new(), reason: "x".into(), at: 1, key: String::new(), ver: 0,
         };
         append_manifest(&m, &e).unwrap();
         e.status = "shrunk".into();
@@ -1248,19 +1310,20 @@ mod tests {
 
     #[test]
     fn ffmpeg_command_matches_the_tested_one() {
-        let a = ffmpeg_args(Path::new("in.mp4"), Path::new("out.mp4"), true, &Mode::Sdr, 1080, 28).join(" ");
+        let aac = audio_args(&["aac".to_string()]).unwrap();
+        let a = ffmpeg_args(Path::new("in.mp4"), Path::new("out.mp4"), true, &Mode::Sdr, 1080, 28, &aac).join(" ");
         assert!(a.contains("-hwaccel cuda -i in.mp4"));
         assert!(a.contains("-c:v hevc_nvenc -preset p5 -rc vbr -cq 28 -b:v 0 -maxrate 12M -bufsize 24M"));
         assert!(a.contains("min(1080,iw)"));
-        assert!(a.contains("-c:a copy -map_metadata 0 -movflags +faststart"));
+        assert!(a.contains("-map 0:a:0 -c:a:0 copy -tag:v hvc1 -map_metadata 0 -movflags +faststart"));
         assert!(!a.contains("use_metadata_tags")); // writes the date twice
         assert!(a.ends_with("out.mp4"));
-        assert!(!ffmpeg_args(Path::new("i"), Path::new("o"), false, &Mode::Sdr, 1080, 28).join(" ").contains("hwaccel"));
+        assert!(!ffmpeg_args(Path::new("i"), Path::new("o"), false, &Mode::Sdr, 1080, 28, &aac).join(" ").contains("hwaccel"));
         assert!(!a.contains("p010le"));
-        let h = ffmpeg_args(Path::new("i"), Path::new("o"), true, &Mode::Hdr(HLG.into()), 1080, 28).join(" ");
+        let h = ffmpeg_args(Path::new("i"), Path::new("o"), true, &Mode::Hdr(HLG.into()), 1080, 28, &aac).join(" ");
         assert!(h.contains(",setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc"));
         assert!(h.contains("-pix_fmt p010le -profile:v main10"));
-        let n = ffmpeg_args(Path::new("i"), Path::new("o"), true, &Mode::ToSdr, 720, 24).join(" ");
+        let n = ffmpeg_args(Path::new("i"), Path::new("o"), true, &Mode::ToSdr, 720, 24, &aac).join(" ");
         assert!(n.contains("min(720,iw)") && n.contains("tonemap=tonemap=hable") && n.contains("-cq 24"));
         assert!(!n.contains("p010le"));
     }
@@ -1842,7 +1905,22 @@ pub fn cli(args: &[String], console: bool) -> i32 {
                 }
             }
         }
+        // Answer at once, and again when done, even if there was nothing to do: a phone that hears nothing
+        // tells its user this app isn't running.
+        for l in &folders {
+            let mut s = live.snapshot();
+            s.state = "scanning".into();
+            s.updated = now_ms();
+            s.version = 1;
+            live::write_status(&l.status, &s);
+        }
         retry = run(&folders, &mut known);
+        live.update(|s| s.updated = now_ms());
+        for (path, s) in live.files() {
+            if folders.iter().any(|l| l.status == path) {
+                live::write_status(&path, &s);
+            }
+        }
     }
 }
 

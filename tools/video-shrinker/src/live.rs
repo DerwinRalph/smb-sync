@@ -188,6 +188,8 @@ pub fn start_writer(live: Live) {
 
 /// Write then rename, so a reader never sees half a file.
 pub fn write_status(path: &Path, status: &Status) {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock();
     let tmp = path.with_extension("json.tmp");
     if let Ok(json) = serde_json::to_vec_pretty(status) {
         if fs::write(&tmp, json).is_ok() {
