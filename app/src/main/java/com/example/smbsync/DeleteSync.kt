@@ -97,7 +97,7 @@ class DeleteSync(
 
         val count = delPc.size + delPhone.size
         if (count >= 20 && count * 2 > entries.size && !allowMany) {
-            log(LogType.INFO, "$count files are gone from one side – not deleted on the other until you confirm", 0)
+            log(LogType.ERROR, errLine(Err.HELD, "", "${plural(count, "file")} waiting. Tap to review."), 0)
             rewrite(entries, forget)
             return DeleteResult(0, 0, count, errors)
         }
@@ -117,7 +117,7 @@ class DeleteSync(
                 log(LogType.DEL_PC, e.target, e.size)
             } catch (ex: Exception) {
                 errors += "${e.target}: ${friendlyError(ex)}"
-                log(LogType.ERROR, "Couldn't delete ${e.target} on the PC: ${friendlyError(ex)}", 0)
+                log(LogType.ERROR, errLine(fileErr(ex, Err.DELETE), e.rel, "On the PC: " + rawError(ex)), 0)
             }
         }
         if (trashed.isNotEmpty()) writePcTrashList(readPcTrashList() + trashed)
@@ -134,7 +134,7 @@ class DeleteSync(
                 log(LogType.DEL_PHONE, e.rel, e.size)
             } catch (ex: Exception) {
                 errors += "${e.rel}: ${ex.message}"
-                log(LogType.ERROR, "Couldn't delete ${e.rel} on the phone: ${ex.message}", 0)
+                log(LogType.ERROR, errLine(Err.DELETE, e.rel, "On the phone: " + rawError(ex)), 0)
             }
         }
         rewrite(entries, forget)

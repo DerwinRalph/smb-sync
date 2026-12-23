@@ -31,6 +31,8 @@
             </intent-filter>
         </activity>
 
+        <receiver android:name=".RetryReceiver" android:exported="false" />
+
         <!-- Lets the backup preview open a phone file in Gallery or a video player. -->
         <provider
             android:name="androidx.core.content.FileProvider"

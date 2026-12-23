@@ -67,11 +67,6 @@ class ShrinkLeftTest {
             assertEquals(listOf("Camera/new.MOV", "Camera/replaced.mp4"), l.waiting)
             assertEquals(listOf("Camera/failed.MOV"), l.failed)
             assertEquals(listOf("Camera/recent.mp4"), l.tooNew)
-            assertEquals(
-                "2 videos not shrunk yet: the PC app isn't running · 1 video couldn't be shrunk · 1 video will be replaced after 30 days",
-                l.summary(true, 30),
-            )
-            assertEquals("", ShrinkLeft(emptyList(), emptyList(), emptyList()).summary(true, 30))
         } finally {
             t.deleteRecursively()
         }

@@ -10,6 +10,9 @@ class ShrunkEntry(
     val rel: String, val status: String, val srcSize: Long, val srcSha: String, val outSize: Long, val outSha: String,
     /** Why the PC left it as it is or couldn't shrink it. */
     val reason: String = "",
+    /** The PC's error code for a failed video, and when the PC handled it (its clock). */
+    val code: String = "",
+    val at: Long = 0,
 )
 
 private fun jsonString(line: String, key: String): String? {
@@ -47,6 +50,7 @@ fun parseManifest(text: String): Map<String, ShrunkEntry> {
         m[rel] = ShrunkEntry(
             rel, jsonString(l, "status") ?: "", jsonLong(l, "src_size"), jsonString(l, "src_sha256") ?: "",
             jsonLong(l, "out_size"), jsonString(l, "out_sha256") ?: "", jsonString(l, "reason") ?: "",
+            jsonString(l, "code") ?: "", jsonLong(l, "at"),
         )
     }
     return m
@@ -62,16 +66,7 @@ class ShrinkLeft(
     val failed: List<String>,
     /** The small copy is ready, but the video is newer than the "replace videos" age. */
     val tooNew: List<String>,
-) {
-    fun summary(pcSilent: Boolean, afterDays: Int): String {
-        fun n(l: List<String>) = "${l.size} video${if (l.size == 1) "" else "s"}"
-        val parts = ArrayList<String>()
-        if (waiting.isNotEmpty()) parts += "${n(waiting)} not shrunk yet" + if (pcSilent) ": the PC app isn't running" else ""
-        if (failed.isNotEmpty()) parts += "${n(failed)} couldn't be shrunk"
-        if (tooNew.isNotEmpty()) parts += "${n(tooNew)} will be replaced after $afterDays days"
-        return parts.joinToString(" · ")
-    }
-}
+)
 
 /**
  * Checks every video the backup knows ([stateFile]) that is still the original on the phone against the PC's
@@ -280,7 +275,7 @@ class VideoSwap(
         val skipped = ArrayList<String>()
         fun skip(rel: String, why: String) {
             skipped += "$rel: $why"
-            log(LogType.INFO, "Kept $rel: $why", 0)
+            log(LogType.ERROR, errLine(Err.REPLACE, rel, why.replaceFirstChar { it.uppercase() }), 0)
         }
         items.forEachIndexed { i, it ->
             if (stopped()) throw SyncAbort(if (swapped > 0) "Stopped – $swapped videos made smaller" else "Stopped")
@@ -338,7 +333,7 @@ class VideoSwap(
             scanned(original)
             swapped++
             freed += it.saves
-            log(LogType.INFO, "Made smaller: ${it.rel} (saves ${fmtBytes(it.saves)})", 0)
+            log(LogType.REPLACED, "${it.rel}$SEP${it.size}$SEP${it.copySize}", it.saves)
         }
         return SwapResult(swapped, freed, skipped)
     }

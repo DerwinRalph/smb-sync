@@ -1,7 +1,7 @@
 # SMB Sync
 
 Android app that backs up a phone's photos and videos to a PC and keeps folders in sync with shared
-folders on a PC over SMB (Windows file sharing), in the spirit of FolderSync. Version 2.0.
+folders on a PC over SMB (Windows file sharing), in the spirit of FolderSync. Version 2.1.
 
 The app has three tabs: **Photos**, **Folders** and **Settings**.
 
@@ -20,9 +20,18 @@ The app has three tabs: **Photos**, **Folders** and **Settings**.
 - **Sync deletions** (optional): a photo deleted on the phone goes to the PC's Recycle Bin, and one deleted on
   the PC goes to the app's trash on the phone. Nothing is deleted when a side can't be read or the other copy
   changed. If more than half of the files go at once, nothing is deleted until you confirm.
+- iPhone videos shrink too; their extra spatial-audio track stays only in the original on the PC.
 - **Recheck** every N days compares every file with the PC again (off while Sync deletions is on).
 
 The app's files on the PC live in a hidden `.smbsync` folder inside the backup folder.
+
+## Problems and log
+
+- Anything wrong shows on the Photos tab or on the folder pair's own card, with a count on the tab icon: the file,
+  a short error and what to do. Tap for the details and **Retry**, **Copy details** or **Ignore**. A problem
+  disappears once a run no longer has it. Every error has a fixed code (`Err` in `Problems.kt`).
+- The log lists each run by step: sent, shrunk, replaced, deleted, skipped and failed. It keeps 30 days.
+- **Share log** makes one text file with the phone's and the PC app's logs, versions and settings, without sign-in details.
 
 ## Folder sync
 
@@ -75,7 +84,10 @@ Everything is in `app/src/main/java/com/example/smbsync/`:
 | `SyncWorker.kt` | Background runs and scheduling (WorkManager) |
 | `Discovery.kt` | Network scan for PCs with file sharing on |
 | `Model.kt` | Folder-pair and photo backup settings, storage, log |
-| `MainActivity.kt` | All screens (Jetpack Compose) |
+| `MainActivity.kt` | The three tabs and permissions |
+| `PhotosTab.kt`, `FoldersTab.kt`, `PairScreen.kt`, `SettingsTab.kt`, `LogScreen.kt` | The screens (Jetpack Compose) |
+| `Ui.kt`, `Pickers.kt` | Shared rows, cards, icons and dialogs; folder, share and PC pickers |
+| `Problems.kt` | Error codes, what is wrong right now, and how a run is logged |
 | `PhotoBackup.kt` | Photo backup (copy only) and the notes it leaves for the PC app |
 | `VideoSwap.kt` | Swapping videos for the PC's small copies, with checks and the app's trash |
 | `DeleteSync.kt` | Sync deletions for photo backup |

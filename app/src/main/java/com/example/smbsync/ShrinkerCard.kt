@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -68,34 +69,11 @@ data class ShrinkerStatus(
 
 /** One video in the PC's current pass: state is waiting, working, shrunk, keep, failed or later. */
 data class PassItem(val file: String, val state: String, val from: Long, val to: Long, val reason: String) {
-    /** The PC's reason for leaving a video as it is, in two or three words. */
-    val why: String
-        get() = when {
-            reason.startsWith("slow-motion") -> "slow motion"
-            reason.startsWith("already") -> "already small"
-            reason.startsWith("BT.2020") -> "unknown colours"
-            reason.contains("would only save") -> "wouldn't save much"
-            else -> reason.take(40)
-        }
-}
-
-/** One video the PC has made a smaller copy of. */
-data class ShrunkVideo(val file: String, val from: Long, val to: Long)
-
-/** The shrunk videos in the PC's manifest (one JSON object per line; a later line for the same file wins). */
-fun parseShrunk(manifest: String): List<ShrunkVideo> {
-    val latest = LinkedHashMap<String, JSONObject>()
-    manifest.lineSequence().filter { it.isNotBlank() }.forEach { line ->
-        runCatching { JSONObject(line) }.getOrNull()?.let { latest[it.optString("rel")] = it }
-    }
-    return latest.values.filter { it.optString("status") == "shrunk" }
-        .map { ShrunkVideo(it.optString("rel"), it.optLong("src_size"), it.optLong("out_size")) }
-        .sortedBy { it.file.lowercase() }
+    val why: String get() = skipReason(reason)
 }
 
 /**
- * Shows the video the PC is shrinking right now; otherwise a one-line total of what it has shrunk, with the
- * files listed on request. [backup] is the photo backup's PC
+ * Shows the video the PC is shrinking right now; nothing otherwise. [backup] is the photo backup's PC
  * folder, where the shrinker keeps its status. Reads only while [active] (Photos tab on screen, app open):
  * every 2 s while shrinking, otherwise every 3 s so even a short pass is seen.
  */
@@ -133,7 +111,7 @@ fun ShrinkerPanel(backup: SyncPair, active: Boolean, onStop: () -> Unit) {
     }
 
     val s = status ?: return
-    val small = MaterialTheme.typography.bodySmall
+    val small = MaterialTheme.typography.bodyMedium
     // The PC rewrites the file every 2 s while working; an older one means it stopped.
     if (!s.working || now - s.updated > 30_000) {
         return
@@ -155,27 +133,24 @@ fun ShrinkerPanel(backup: SyncPair, active: Boolean, onStop: () -> Unit) {
             modifier = Modifier.fillMaxWidth(),
         )
         Spacer(Modifier.height(6.dp))
-        val green = androidx.compose.ui.graphics.Color(0xFF2E7D32)
         s.pass.forEach { p ->
             val name = p.file.substringAfterLast('/')
-            val (mark, right, color) = when (p.state) {
-                "working" -> Triple(
-                    "▸", "${(s.progress * 100).toInt()}%" + if (s.etaSecs > 0) " · ${fmtSecs(s.etaSecs)} left" else "",
-                    cs.onSurface,
-                )
-                "shrunk" -> Triple("✓", "${fmtBytes(p.from)} → ${fmtBytes(p.to)}", green)
-                "keep" -> Triple("–", "skipped · ${p.why}", cs.onSurfaceVariant)
-                "failed" -> Triple("!", "failed", cs.error)
-                "later" -> Triple("·", "next time", cs.onSurfaceVariant)
-                else -> Triple("·", "waiting", cs.onSurfaceVariant)
+            val (icon, right, color) = when (p.state) {
+                "working" -> Triple(Ic.clock, "${(s.progress * 100).toInt()}%" + if (s.etaSecs > 0) ", ${fmtSecs(s.etaSecs)} left" else "", cs.onSurface)
+                "shrunk" -> Triple(Ic.check, "${fmtBytes(p.from)} to ${fmtBytes(p.to)}", cs.onSurfaceVariant)
+                "keep" -> Triple(Ic.minus, p.why, cs.onSurfaceVariant)
+                "failed" -> Triple(Ic.alert, videoErr("", p.reason).title, cs.error)
+                "later" -> Triple(Ic.minus, "Next time", cs.onSurfaceVariant)
+                else -> Triple(Ic.minus, "Waiting", cs.onSurfaceVariant)
             }
             androidx.compose.foundation.layout.Row(
                 Modifier.fillMaxWidth().padding(vertical = 2.dp),
                 verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
             ) {
-                Text(mark, Modifier.width(18.dp), color = color, style = small)
+                androidx.compose.material3.Icon(icon, null, Modifier.size(16.dp), tint = if (p.state == "shrunk") cs.primary else color)
+                Spacer(Modifier.width(8.dp))
                 Text(
-                    name + if (p.state == "working" && s.hdr) " · HDR" else "", Modifier.weight(1f),
+                    name + if (p.state == "working" && s.hdr) ", HDR" else "", Modifier.weight(1f),
                     style = small, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
                     fontWeight = if (p.state == "working") androidx.compose.ui.text.font.FontWeight.Medium else null,
                 )
@@ -184,7 +159,7 @@ fun ShrinkerPanel(backup: SyncPair, active: Boolean, onStop: () -> Unit) {
             }
         }
         val hidden = total - s.pass.size
-        if (hidden > 0) Text("+ $hidden more", style = small, color = cs.onSurfaceVariant)
+        if (hidden > 0) Text("$hidden more", style = small, color = cs.onSurfaceVariant)
     }
 }
 
@@ -192,57 +167,4 @@ private fun fmtSecs(s: Long): String = when {
     s >= 3600 -> "${s / 3600} h ${s % 3600 / 60} min"
     s >= 60 -> "${s / 60} min"
     else -> "$s s"
-}
-
-/** "5 videos shrunk · saved 129 MB", and on tap the list of files with their sizes before and after. */
-@Composable
-private fun ShrunkSummary(backup: SyncPair, s: ShrinkerStatus) {
-    var open by remember { mutableStateOf(false) }
-    var files by remember { mutableStateOf<List<ShrunkVideo>?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-    val cs = MaterialTheme.colorScheme
-    val small = MaterialTheme.typography.bodySmall
-    LaunchedEffect(open, s.shrunk) {
-        if (!open) return@LaunchedEffect
-        error = null
-        try {
-            files = withContext(Dispatchers.IO) {
-                Smb(backup).use { smb ->
-                    smb.connect()
-                    val buf = ByteArrayOutputStream()
-                    smb.download(SHRINKER_MANIFEST, buf, {}, { false })
-                    parseShrunk(buf.toString(Charsets.UTF_8.name()))
-                }
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            error = friendlyError(e)
-        }
-    }
-    Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
-        androidx.compose.foundation.layout.Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-            Text(
-                "${s.shrunk} video${if (s.shrunk == 1) "" else "s"} shrunk · saved ${fmtBytes(s.originalBytes - s.copyBytes)}",
-                Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
-            )
-            androidx.compose.material3.TextButton(onClick = { open = !open }) { Text(if (open) "Hide" else "Show files") }
-        }
-        if (open) {
-            val list = files
-            when {
-                error != null -> Text(error!!, style = small, color = cs.error)
-                list == null -> Text("Loading…", style = small, color = cs.onSurfaceVariant)
-                else -> list.forEach { f ->
-                    androidx.compose.foundation.layout.Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
-                        Text(
-                            f.file.substringAfterLast('/'), Modifier.weight(1f),
-                            style = small, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
-                        )
-                        Text("${fmtBytes(f.from)} → ${fmtBytes(f.to)}", style = small, color = cs.onSurfaceVariant)
-                    }
-                }
-            }
-        }
-    }
 }

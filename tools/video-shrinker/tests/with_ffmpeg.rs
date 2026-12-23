@@ -253,6 +253,9 @@ fn mov_that_failed_before_is_retried_and_keeps_its_sound() {
     // Failed with this same version: not tried over and over.
     fs::write(manifest_path(&lay.state), old(&format!(",\"ver\":{ENCODER_VERSION}"))).unwrap();
     assert_eq!(pass().shrunk, 0);
+    // The phone's Retry: tried again once.
+    fs::write(lay.src.join(".smbsync").join("retry.tsv"), "Camera/IMG_1.MOV\n").unwrap();
+    assert_eq!(pass().shrunk, 1);
     // Failed with an older one: tried again.
     fs::write(manifest_path(&lay.state), old("")).unwrap();
     let sum = pass();

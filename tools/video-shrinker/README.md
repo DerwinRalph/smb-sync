@@ -27,6 +27,11 @@ at most 1080p) before it gets its real name.
 result, and the copy's size and SHA-256. The phone uses it to prove its file is the same original before
 swapping. `output\.shrinker\shrinker.log` is the activity log.
 
+A failed video's line also has a `code` the phone turns into its error message: VID-01 audio that can't be kept,
+VID-02 damaged file, VID-03 conversion failed, VID-04 no space on the PC. The phone's **Retry** leaves
+`.smbsync\retry.tsv` (paths of failed videos to try again), which is read once. The log is capped: past 2.5 MB it
+becomes `shrinker.old.log`.
+
 `status.json` is rewritten every 2 s while a video is being shrunk (and once when that stops); the SMB Sync
 app shows that progress on the Photos tab. Nothing is written while idle.
 

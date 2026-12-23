@@ -28,6 +28,12 @@ fun requestStop(shareRoot: Remote, now: Long) {
     shareRoot.upload(".smbsync-stop", "stop\n$now\n".byteInputStream(), now, {}, { false })
 }
 
+/** Asks the PC to try these failed videos again; read (and removed) by its next pass. */
+fun putRetries(pc: Remote, rels: List<String>, now: Long) {
+    pc.mkdirs(APP_DIR)
+    pc.upload("$APP_DIR/retry.tsv", rels.joinToString("") { "$it\n" }.byteInputStream(), now, {}, { false })
+}
+
 /** The PC video shrinker's record of every video it has handled (JSON lines). */
 const val SHRINKER_MANIFEST = "$APP_DIR/shrinker/manifest.jsonl"
 
@@ -242,6 +248,7 @@ class PhotoBackup(
     private fun writeMarker() {
         val text = marker ?: return
         try {
+            if (!pc.isConnected) pc.connect() // nothing new to copy: not connected yet
             if (putMarker(pc, text, now(), stopped)) log(LogType.INFO, "Told the PC video shrinker about this backup folder", 0)
         } catch (e: Exception) {
             log(LogType.INFO, "Couldn't write the backup marker: ${friendlyError(e)}", 0)
@@ -299,7 +306,7 @@ class PhotoBackup(
                 if (stopped()) throw SyncAbort(if (sent > 0) "Stopped – $sent sent to PC" else "Stopped")
                 val msg = "${item.rel}: ${friendlyError(e)}"
                 errors += msg
-                log(LogType.ERROR, msg, 0)
+                log(LogType.ERROR, errLine(fileErr(e, Err.COPY), item.rel, rawError(e)), 0)
                 if (!pc.isConnected) throw SyncAbort("PC not reachable")
             }
             moved += item.size

@@ -48,8 +48,11 @@ class SyncState(private val file: File) {
 
 class SyncAbort(msg: String) : Exception(msg)
 
-/** SCAN: one line per run saying how much was compared. */
-enum class LogType { START, END, FAILED, UP, DOWN, DEL_PHONE, DEL_PC, FOLDER, CONFLICT, ERROR, INFO, SCAN }
+/**
+ * SCAN: one line per run saying how much was compared. ERROR lines are written with [errLine]. SHRUNK and
+ * REPLACED hold "rel, size before, size after" and SKIPPED "rel, reason", split by [SEP]; their size is what was saved.
+ */
+enum class LogType { START, END, FAILED, UP, DOWN, DEL_PHONE, DEL_PC, FOLDER, CONFLICT, ERROR, INFO, SCAN, SHRUNK, REPLACED, SKIPPED }
 
 /** Live state of a running sync. Byte counts are 0 until the list of changes is known. */
 data class Progress(
@@ -295,7 +298,7 @@ class SyncEngine(
             smb.list(rel)
         } catch (e: Exception) {
             if (rel.isEmpty() || !smb.isConnected) throw e
-            log(LogType.ERROR, "$rel — can't read this PC folder, skipped (${friendlyError(e)})", 0)
+            log(LogType.ERROR, errLine(fileErr(e, Err.READ_DIR), rel, rawError(e)), 0)
             unknown += rel
             return
         }
@@ -326,7 +329,7 @@ class SyncEngine(
             }
             if (l != null && r != null && l.dir != r.dir) {
                 res.errors += "${l.path}: is a folder on one side and a file on the other"
-                log(LogType.ERROR, "${l.path} — is a folder on one side and a file on the other", 0)
+                log(LogType.ERROR, errLine(Err.NAME_CLASH, l.path, "Folder on one side, file on the other"), 0)
                 continue
             }
             val isDir = l?.dir ?: r!!.dir
@@ -401,7 +404,7 @@ class SyncEngine(
             ConflictPolicy.NEWER_WINS -> actions += if (l.mtime >= r.mtime) upload(k, l) else download(k, r)
             ConflictPolicy.SKIP -> {
                 res.conflicts++
-                log(LogType.CONFLICT, "${l.path} — changed on both sides, skipped", 0)
+                log(LogType.SKIPPED, "${l.path}${SEP}Changed on both sides", 0)
             }
             ConflictPolicy.KEEP_BOTH -> actions += Action(LogType.CONFLICT, l.path, l.size + r.size) {
                 val f = File(root, l.path)
@@ -533,7 +536,8 @@ class SyncEngine(
                 }
                 val msg = friendlyError(e)
                 res.errors += "${a.path}: $msg"
-                log(LogType.ERROR, "${a.path} — ${verb(a.type).lowercase(Locale.ROOT)} failed: $msg", 0)
+                val err = if (a.type == LogType.DEL_PHONE || a.type == LogType.DEL_PC) Err.DELETE else Err.COPY
+                log(LogType.ERROR, errLine(fileErr(e, err), a.path, rawError(e)), 0)
                 if (!smb.isConnected) throw SyncAbort("Connection to the PC was lost (${res.summary()})")
             }
             doneBytes += a.bytes

@@ -87,11 +87,12 @@ object Scheduler {
         wm.cancelAllWorkByTag(timedTag(id))
     }
 
-    fun syncNow(ctx: Context, id: String, allowDeletes: Boolean = false) {
+    /** [retry] also asks the PC to try the videos it failed on again. */
+    fun syncNow(ctx: Context, id: String, allowDeletes: Boolean = false, retry: Boolean = false) {
         SyncStatus.set(id, Progress("Starting…"))
         val req = OneTimeWorkRequestBuilder<SyncWorker>()
             .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-            .setInputData(workDataOf("pairId" to id, "manual" to true, "allowDeletes" to allowDeletes))
+            .setInputData(workDataOf("pairId" to id, "manual" to true, "allowDeletes" to allowDeletes, "retry" to retry))
             .build()
         WorkManager.getInstance(ctx).enqueueUniqueWork(manualName(id), ExistingWorkPolicy.REPLACE, req)
     }
@@ -139,6 +140,55 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
     private fun openApp() = PendingIntent.getActivity(
         applicationContext, 0, Intent(applicationContext, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
     )
+
+    /** One notification per run, only for problems that weren't there before. */
+    private fun notifyProblems(where: String, new: List<Problem>) {
+        val show = new.filter { !it.ignored }
+        if (show.isEmpty()) return
+        val one = show.singleOrNull()
+        val title = if (one != null && one.rel.isEmpty()) one.err.title else "${plural(show.size, "problem")} in $where"
+        val lines = show.take(6).map {
+            if (it.rel.isEmpty()) listOf(if (one == null) it.err.title + "." else "", it.err.hint, it.detail.takeIf { _ -> it.err == Err.APP_OFF } ?: "").filter { t -> t.isNotEmpty() }.joinToString(" ")
+            else "${it.name}: ${it.err.title}"
+        } + if (show.size > 6) listOf("${show.size - 6} more") else emptyList()
+        val retry = PendingIntent.getBroadcast(
+            applicationContext, notifId,
+            Intent(applicationContext, RetryReceiver::class.java).putExtra("id", pairId).putExtra("notif", notifId + 1),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        try {
+            nm.notify(
+                notifId + 1,
+                NotificationCompat.Builder(applicationContext, CH_RESULT)
+                    .setSmallIcon(android.R.drawable.stat_notify_error)
+                    .setContentTitle(title)
+                    .setContentText(lines.first())
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(lines.joinToString("\n")))
+                    .setAutoCancel(true)
+                    .setContentIntent(openApp())
+                    .addAction(0, "View", openApp())
+                    .addAction(0, "Retry", retry)
+                    .build()
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Saves what went wrong, tells the user about anything new, and closes the run's log. */
+    private fun finishRun(log: RunLog, where: String, complete: Boolean, ok: Boolean, msg: String) {
+        log.add(if (ok) LogType.END else LogType.FAILED, msg)
+        log.finish()
+        val new = ProblemStore.update(pairId, log.problems.values.toList(), complete)
+        if (ProblemStore.of(pairId).none { !it.ignored }) nm.cancel(notifId + 1) // all solved
+        else notifyProblems(where, new)
+    }
+
+    /** Logs why a run ended early. Being away from the PC is normal for scheduled runs, so that isn't a problem. */
+    private fun failed(e: Exception, log: RunLog, manual: Boolean) {
+        val err = runErr(e) ?: return
+        if (isStopped || (err == Err.PC_UNREACHABLE && !manual)) return
+        log.problem(err, "", if (e is SyncAbort) e.message ?: "" else rawError(e))
+    }
 
     private fun progressNotification(title: String, text: String, percent: Int = -1) =
         NotificationCompat.Builder(applicationContext, CH_PROGRESS)
@@ -265,7 +315,9 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
     private fun runPhotos(manual: Boolean, foreground: Boolean) {
         val settings = SettingsStore.settings.value
         val ps = settings.photos
-        val logger = SyncLog(PairStore.logFile(PHOTOS_ID))
+        val logger = RunLog(SyncLog(PairStore.logFile(PHOTOS_ID)), ProblemStore.of(PHOTOS_ID).map { it.key }.toSet(), manual)
+        val retry = inputData.getBoolean("retry", false)
+        var complete = false
         logger.add(LogType.START, "Photo backup · ${if (manual) "manual" else "scheduled"}")
         var lastNotify = 0L
         var ok: Boolean
@@ -334,14 +386,37 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                     fun stillBig() = shrinkLeft(
                         java.io.File(cur.phoneFolder), PairStore.stateFile(PHOTOS_ID), swapper.manifest(), cur.swapAfterDays, System.currentTimeMillis(),
                     )
-                    // Videos the PC hasn't handled (just sent, or left from a time its app wasn't running):
-                    // ask it to shrink them and wait, so one run does both.
-                    if (!cur.shrinkPaused && stillBig().waiting.isNotEmpty()) {
+                    // Videos the PC hasn't handled (just sent, or left from a time its app wasn't running), and with
+                    // Retry the ones it failed on: ask it to shrink them and wait, so one run does both.
+                    val before = swapper.manifest()
+                    val todo = stillBig()
+                    val again = if (retry) todo.failed else emptyList()
+                    if (!cur.shrinkPaused && (todo.waiting.isNotEmpty() || again.isNotEmpty())) {
+                        if (again.isNotEmpty()) putRetries(smb, again, System.currentTimeMillis())
                         askPcToShrink(settings, ps, logger)
                         pcSilent = !waitForShrinker(smb, logger)
                     }
+                    // What the PC did with them since.
+                    val after = swapper.manifest()
+                    for (rel in todo.waiting + again) {
+                        val e = after[rel]?.takeIf { it.at != before[rel]?.at } ?: continue
+                        when (e.status) {
+                            "shrunk" -> logger.add(LogType.SHRUNK, "$rel$SEP${e.srcSize}$SEP${e.outSize}", e.srcSize - e.outSize)
+                            "keep" -> logger.add(LogType.SKIPPED, "$rel$SEP${skipReason(e.reason)}")
+                        }
+                    }
                     swap = swapper.run()
-                    left = stillBig()
+                    left = stillBig().also { l ->
+                        l.failed.forEach { rel ->
+                            val e = after[rel]
+                            val err = videoErr(e?.code ?: "", e?.reason ?: "")
+                            if (e?.at != before[rel]?.at) logger.problem(err, rel, e?.reason ?: "") else logger.still(err, rel, e?.reason ?: "")
+                        }
+                        val waiting = l.waiting.size + if (pcSilent) again.size else 0 // a Retry nobody heard
+                        if (waiting > 0 && !cur.shrinkPaused && !isStopped) logger.problem(
+                            if (pcSilent) Err.APP_OFF else Err.APP_SILENT, "", "${plural(waiting, "video")} waiting to shrink.",
+                        )
+                    }
                     // Tell the PC which copies are on the phone now, so it can delete them.
                     if (swap!!.swapped > 0) {
                         SettingsStore.update { it.copy(photos = it.photos.copy(lastSwapRun = swapStart)) }
@@ -358,46 +433,28 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             msg = r.summary() + (swap?.takeIf { it.swapped > 0 }?.let { " · " + it.summary() } ?: "") +
                 (dels?.summary()?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: "")
             if ((dels?.errors?.size ?: 0) > 0) ok = false
-            left?.let { l ->
-                l.summary(pcSilent, SettingsStore.settings.value.photos.swapAfterDays).takeIf { it.isNotEmpty() }?.let { msg += " · $it" }
-                l.failed.take(20).forEach { logger.add(LogType.INFO, "The PC couldn't shrink $it") }
-            }
             // New files on the PC, or copies the phone has now (the PC deletes those): tell it straight away.
             val alreadyAsked = r.sent > 0 && SettingsStore.settings.value.photos.freeSpace
             val p = SettingsStore.settings.value.photos
             val askShrink = ((r.sent > 0 && !alreadyAsked) || (swap?.swapped ?: 0) > 0) && p.shrinkVideos && !p.shrinkPaused
             // Files deleted here wait in .smbsync/deleted until the PC app moves them to its Recycle Bin.
             if (askShrink || (dels?.onPc ?: 0) > 0) askPcToShrink(settings, ps, logger)
+            complete = !isStopped
         } catch (e: SyncAbort) {
             ok = false
             msg = e.message ?: "Stopped"
+            failed(e, logger, manual)
         } catch (e: Exception) {
             ok = false
             msg = friendlyError(e)
+            failed(e, logger, manual)
         }
         if (isStopped && !msg.startsWith("Stopped")) msg = "Stopped"
-        logger.add(if (ok) LogType.END else LogType.FAILED, msg)
-        logger.trim()
         SettingsStore.update { it.copy(photos = it.photos.copy(lastRun = System.currentTimeMillis(), lastResult = msg, lastOk = ok)) }
-        if (!ok && !isStopped && (manual || !isUnreachable(msg))) {
-            try {
-                nm.notify(
-                    notifId + 1,
-                    NotificationCompat.Builder(applicationContext, CH_RESULT)
-                        .setSmallIcon(android.R.drawable.stat_notify_error)
-                        .setContentTitle("Photo backup problem")
-                        .setContentText(msg)
-                        .setStyle(NotificationCompat.BigTextStyle().bigText(msg))
-                        .setAutoCancel(true)
-                        .setContentIntent(openApp())
-                        .build()
-                )
-            } catch (_: Exception) {
-            }
-        }
+        finishRun(logger, "photo backup", complete, ok, msg)
     }
 
-    private fun askPcToShrink(settings: AppSettings, ps: PhotoSettings, logger: SyncLog) {
+    private fun askPcToShrink(settings: AppSettings, ps: PhotoSettings, logger: RunLog) {
         try {
             Smb(settings.pc.asPair()).use { root ->
                 root.connect()
@@ -413,7 +470,7 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
      * the backup card. Gives up after 30 s if it never starts (PC app not installed or not running), if its
      * status goes quiet for a minute, or after 2 hours. False only if the PC app never answered at all.
      */
-    private fun waitForShrinker(smb: Smb, logger: SyncLog): Boolean {
+    private fun waitForShrinker(smb: Smb, logger: RunLog): Boolean {
         fun read(): ShrinkerStatus? = try {
             val buf = java.io.ByteArrayOutputStream()
             smb.download(SHRINKER_STATUS, buf, {}, { isStopped })
@@ -457,7 +514,8 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
     }
 
     private fun runSync(pair: SyncPair, manual: Boolean, foreground: Boolean) {
-        val logger = SyncLog(PairStore.logFile(pair.id))
+        val logger = RunLog(SyncLog(PairStore.logFile(pair.id)), ProblemStore.of(pair.id).map { it.key }.toSet(), manual)
+        var complete = false
         logger.add(LogType.START, "${pair.mode.label} · ${if (manual) "manual" else "scheduled"}")
         var lastNotify = 0L
         val engine = SyncEngine(pair, Smb(pair, { SettingsStore.settings.value.uploadLimitBytes }, { SettingsStore.settings.value.downloadLimitBytes }), PairStore.stateFile(pair.id), logger::add, { p ->
@@ -485,36 +543,31 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             val r = engine.run()
             ok = r.errors.isEmpty()
             msg = r.summary()
+            complete = !r.cancelled
         } catch (e: SyncAbort) {
             ok = false
             msg = e.message ?: "Stopped"
+            failed(e, logger, manual)
         } catch (e: Exception) {
             ok = false
             msg = friendlyError(e)
+            failed(e, logger, manual)
         }
         if (isStopped && !msg.startsWith("Stopped")) msg = "Stopped"
         flushScan()
         rescanOnce(pair)
-        logger.add(if (ok) LogType.END else LogType.FAILED, msg)
-        logger.trim()
         PairStore.update(pair.id) { it.copy(lastSync = System.currentTimeMillis(), lastResult = msg, lastOk = ok) }
+        finishRun(logger, pair.name, complete, ok, msg)
+    }
+}
 
-        // Being away from home is normal for scheduled runs; don't nag about it.
-        if (!ok && !isStopped && (manual || !isUnreachable(msg))) {
-            try {
-                nm.notify(
-                    notifId + 1,
-                    NotificationCompat.Builder(applicationContext, CH_RESULT)
-                        .setSmallIcon(android.R.drawable.stat_notify_error)
-                        .setContentTitle("Sync problem: ${pair.name}")
-                        .setContentText(msg)
-                        .setStyle(NotificationCompat.BigTextStyle().bigText(msg))
-                        .setAutoCancel(true)
-                        .setContentIntent(openApp())
-                        .build()
-                )
-            } catch (_: Exception) {
-            }
-        }
+/** The Retry button on a problem notification. */
+class RetryReceiver : android.content.BroadcastReceiver() {
+    override fun onReceive(ctx: Context, intent: Intent) {
+        val id = intent.getStringExtra("id") ?: return
+        PairStore.init(ctx)
+        SettingsStore.init(ctx)
+        ctx.getSystemService(NotificationManager::class.java).cancel(intent.getIntExtra("notif", 0))
+        Scheduler.syncNow(ctx, id, retry = true)
     }
 }

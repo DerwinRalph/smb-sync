@@ -53,6 +53,8 @@ pub fn pass_window(items: &[PassItem], current: usize) -> Vec<PassItem> {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Status {
     pub version: u32,
+    /// This program's own version, for the phone's shared log.
+    pub app: String,
     /// When this was written (Unix ms). The phone treats an old value as "not running".
     pub updated: u64,
     /// "starting", "scanning", "encoding", "checking" or "idle".
@@ -188,6 +190,9 @@ pub fn start_writer(live: Live) {
 
 /// Write then rename, so a reader never sees half a file.
 pub fn write_status(path: &Path, status: &Status) {
+    let mut status = status.clone();
+    status.app = env!("CARGO_PKG_VERSION").into();
+    let status = &status;
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _one = ONE_AT_A_TIME.lock();
     let tmp = path.with_extension("json.tmp");

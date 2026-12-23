@@ -17,8 +17,8 @@ import javax.crypto.spec.GCMParameterSpec
 
 enum class SyncMode(val label: String, val arrow: String, val desc: String) {
     TWO_WAY("Two-way", "⇄", "Anything added or changed on either side is copied to the other."),
-    TO_PC("Phone → PC only", "→", "Only what you add or change on the phone is sent to the PC. PC changes are ignored."),
-    TO_PHONE("PC → Phone only", "←", "Only what you add or change on the PC is brought to the phone. Phone changes are ignored."),
+    TO_PC("Phone to PC", "→", "Only what you add or change on the phone is sent to the PC. PC changes are ignored."),
+    TO_PHONE("PC to phone", "←", "Only what you add or change on the PC is brought to the phone. Phone changes are ignored."),
 }
 
 enum class ConflictPolicy(val label: String) {
@@ -93,6 +93,8 @@ data class SyncPair(
      * root; anything else is a name pattern (* and ? wildcards) matched against every file and folder name.
      */
     val excludes: List<String> = emptyList(),
+    /** Which side each excluded folder was picked on ("phone" or "pc"), for display; both sides skip it. */
+    val excludeSides: Map<String, String> = emptyMap(),
     val wifiOnly: Boolean = true,
     val chargingOnly: Boolean = false,
     val subfolders: Boolean = true,
@@ -133,7 +135,7 @@ private fun SyncPair.toJson() = JSONObject().apply {
     put("remotePath", remotePath); put("localPath", localPath)
     put("mode", mode.name); put("syncDeletions", syncDeletions); put("conflict", conflict.name)
     put("schedType", schedType.name); put("intervalMin", intervalMin); put("dailyAt", dailyAt); put("days", days)
-    put("excludes", JSONArray(excludes))
+    put("excludes", JSONArray(excludes)); put("excludeSides", JSONObject(excludeSides))
     put("wifiOnly", wifiOnly); put("chargingOnly", chargingOnly)
     put("subfolders", subfolders); put("skipHidden", skipHidden)
     put("lastSync", lastSync); put("lastResult", lastResult); put("lastOk", lastOk)
@@ -155,6 +157,7 @@ private fun pairFromJson(o: JSONObject) = SyncPair(
     },
     dailyAt = o.optInt("dailyAt", 22 * 60), days = o.optInt("days", ALL_DAYS),
     excludes = o.optJSONArray("excludes")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
+    excludeSides = o.optJSONObject("excludeSides")?.let { s -> s.keys().asSequence().associateWith { s.getString(it) } } ?: emptyMap(),
     wifiOnly = o.optBoolean("wifiOnly", true), chargingOnly = o.optBoolean("chargingOnly", false),
     subfolders = o.optBoolean("subfolders", true), skipHidden = o.optBoolean("skipHidden", true),
     lastSync = o.optLong("lastSync"), lastResult = o.optString("lastResult"),
@@ -170,6 +173,7 @@ object PairStore {
     fun init(ctx: Context) {
         if (::dir.isInitialized) return
         dir = ctx.applicationContext.filesDir
+        ProblemStore.init(ctx)
         val f = File(dir, "pairs.json")
         if (f.exists()) {
             try {
@@ -209,6 +213,7 @@ object PairStore {
         save()
         resetState(id)
         logFile(id).delete()
+        ProblemStore.clear(id)
     }
 
     fun resetState(id: String) {
@@ -444,10 +449,12 @@ class SyncLog(private val file: File) {
     }
 
     @Synchronized
-    fun trim(max: Int = 3000) {
+    fun trim(max: Int = 20_000, keepDays: Int = 30, now: Long = System.currentTimeMillis()) {
         try {
             val lines = file.readLines()
-            if (lines.size > max) file.writeText(lines.takeLast(max).joinToString("\n") + "\n")
+            val oldest = now - keepDays * 86_400_000L
+            val keep = lines.takeLast(max).dropWhile { (it.substringBefore('\t').toLongOrNull() ?: 0) < oldest }
+            if (keep.size < lines.size) file.writeText(keep.joinToString("") { it + "\n" })
         } catch (_: Exception) {
         }
     }

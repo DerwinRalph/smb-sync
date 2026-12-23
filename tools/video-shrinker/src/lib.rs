@@ -450,6 +450,25 @@ pub struct Entry {
     /// [`ENCODER_VERSION`] when it was handled (0 = before that was recorded).
     #[serde(default)]
     pub ver: u32,
+    /// For a failed video, which error the phone shows (see [`error_code`]).
+    #[serde(default)]
+    pub code: String,
+}
+
+/// The phone's error code for a failure: VID-01 audio that can't be kept, VID-02 damaged file,
+/// VID-04 no space on this PC, VID-03 anything else.
+pub fn error_code(reason: &str) -> &'static str {
+    let r = reason.to_lowercase();
+    let has = |w: &[&str]| w.iter().any(|x| r.contains(x));
+    if has(&["no space left", "not enough space", "os error 112", "disk full"]) {
+        "VID-04"
+    } else if has(&["its sound"]) {
+        "VID-01"
+    } else if has(&["ffprobe failed", "invalid data found", "moov atom", "no video stream"]) {
+        "VID-02"
+    } else {
+        "VID-03"
+    }
 }
 
 pub fn manifest_path(state: &Path) -> PathBuf {
@@ -637,6 +656,7 @@ pub fn run_once(ctx: &mut Ctx, dry_run: bool) -> Result<Summary, String> {
     // and never made again (even if the settings change).
     let swapped = read_swapped(&ctx.src);
     let arrived = read_arrived(&ctx.src);
+    let asked = if dry_run { Default::default() } else { take_retries(&ctx.src) };
     if !dry_run {
         hide_app_dir(&ctx.src);
         recycle_phone_deletes(&ctx.src, &mut *ctx.log);
@@ -656,7 +676,9 @@ pub fn run_once(ctx: &mut Ctx, dry_run: bool) -> Result<Summary, String> {
             continue;
         }
         if let Some(e) = done.get(&f.rel) {
-            let retry = e.status == "failed" && e.ver < ENCODER_VERSION;
+            // A failed video is tried again after an update that can do more, when the phone asks for it, or
+            // when there was no space (there may be now).
+            let retry = e.status == "failed" && (e.ver < ENCODER_VERSION || asked.contains(&f.rel) || e.code == "VID-04");
             if !retry && e.src_size == f.size && e.src_mtime == f.mtime && e.key == ctx.settings.key() {
                 continue; // already handled this exact version with these settings
             }
@@ -698,7 +720,10 @@ pub fn run_once(ctx: &mut Ctx, dry_run: bool) -> Result<Summary, String> {
             s.hdr = false;
             s.file_seconds = 0.0;
         });
-        let e = process(ctx, f);
+        let mut e = process(ctx, f);
+        if let Some(e) = e.as_mut().filter(|e| e.status == "failed") {
+            e.code = error_code(&e.reason).into();
+        }
         match &e {
             Some(e) => {
                 items[i].state = e.status.clone();
@@ -807,6 +832,7 @@ fn process(ctx: &mut Ctx, f: &Found) -> Option<Entry> {
         at: now_ms(),
         key: ctx.settings.key(),
         ver: ENCODER_VERSION,
+        code: String::new(),
     };
     let target = ctx.out.join(f.rel.replace('/', std::path::MAIN_SEPARATOR_STR));
     // A copy made earlier with other settings no longer counts.
@@ -1042,6 +1068,32 @@ mod tests {
         assert_ne!(unsafe { GetFileAttributesW(w.as_ptr()) } & FILE_ATTRIBUTE_HIDDEN, 0);
         assert!(hide_app_dir(&t)); // already hidden: fine
         assert!(!hide_app_dir(&t.join("none")));
+        fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn failures_get_a_code() {
+        assert_eq!(error_code("its sound (apple_apac) can't be copied"), "VID-01");
+        assert_eq!(error_code("ffprobe failed: moov atom not found"), "VID-02");
+        assert_eq!(error_code("ffmpeg: Error writing trailer: No space left on device"), "VID-04");
+        assert_eq!(error_code("can't create D:\\x: not enough space (os error 112)"), "VID-04");
+        assert_eq!(error_code("copy is 1.0s long, original 9.0s"), "VID-03");
+    }
+
+    #[test]
+    fn retries_are_read_once_and_logs_are_capped() {
+        let t = std::env::temp_dir().join(format!("shrinktest-retry-{}", std::process::id()));
+        fs::create_dir_all(t.join(APP_DIR)).unwrap();
+        fs::write(t.join(APP_DIR).join("retry.tsv"), "Camera/a.mp4\n\nCamera/b.mp4\n").unwrap();
+        assert_eq!(take_retries(&t).len(), 2);
+        assert!(take_retries(&t).is_empty());
+        let l = t.join("shrinker.log");
+        fs::write(&l, vec![b'x'; 2_600_000]).unwrap();
+        cap_log(&l);
+        assert!(!l.exists() && t.join("shrinker.old.log").exists());
+        fs::write(&l, "small").unwrap();
+        cap_log(&l);
+        assert!(l.exists());
         fs::remove_dir_all(&t).unwrap();
     }
 
@@ -1296,7 +1348,7 @@ mod tests {
         let m = manifest_path(&t);
         let mut e = Entry {
             rel: "Camera/a.mp4".into(), src_size: 10, src_mtime: 5, src_sha256: "ab".into(), status: "failed".into(),
-            out_size: 0, out_sha256: String::new(), reason: "x".into(), at: 1, key: String::new(), ver: 0,
+            out_size: 0, out_sha256: String::new(), reason: "x".into(), at: 1, key: String::new(), ver: 0, code: String::new(),
         };
         append_manifest(&m, &e).unwrap();
         e.status = "shrunk".into();
@@ -1748,6 +1800,7 @@ pub fn cli(args: &[String], console: bool) -> i32 {
                 Some(lk)
             };
             let log_path = l.state.join("shrinker.log");
+            cap_log(&log_path);
             let mut log = |msg: &str| {
                 live.line(msg);
                 let line = format!("{} {msg}", stamp());
@@ -1963,6 +2016,22 @@ pub fn read_swapped(src: &Path) -> std::collections::HashSet<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Failed videos the phone's Retry button asked for (`.smbsync\retry.tsv`, one path per line). Read once: the
+/// file is removed, so a video that fails again isn't tried over and over.
+pub fn take_retries(src: &Path) -> std::collections::HashSet<String> {
+    let f = src.join(APP_DIR).join("retry.tsv");
+    let Ok(t) = fs::read_to_string(&f) else { return Default::default() };
+    let _ = fs::remove_file(&f);
+    t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
+}
+
+/// Keeps a log at a sensible size: past 2.5 MB it becomes `shrinker.old.log` and a new one starts.
+pub fn cap_log(log: &Path) {
+    if fs::metadata(log).map(|m| m.len() > 2_500_000).unwrap_or(false) {
+        let _ = fs::rename(log, log.with_extension("old.log"));
+    }
 }
 
 /// Files deleted on the phone: the phone moves them into `<backup>\.smbsync\deleted` (listed in `deleted.tsv`
