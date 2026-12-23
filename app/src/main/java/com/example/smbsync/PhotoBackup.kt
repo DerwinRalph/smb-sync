@@ -237,7 +237,7 @@ class PhotoBackup(
                         items += BackupItem(rel, target, size, mtime)
                         taken += name.lowercase()
                     }
-                    there != null && !there.dir && there.size == size -> {
+                    there != null && !there.dir && there.size == size && samePhoto(rel, there, mtime) -> {
                         // Already on the PC (copied before this app, or by an earlier version of it).
                         remember(rel, size, mtime, target)
                         alreadyThere++
@@ -276,6 +276,20 @@ class PhotoBackup(
             val c = "$base ($n)$ext"
             if (c.lowercase() !in taken) return c
             n++
+        }
+    }
+
+    /**
+     * Whether [there], with the same name and size, really is the phone's [rel]. RAW photos often have the same size.
+     * The same date settles it (copies keep the date); otherwise pieces of both files are compared.
+     */
+    private fun samePhoto(rel: String, there: Meta, mtime: Long): Boolean {
+        if (kotlin.math.abs(there.mtime - mtime) <= 2000) return true
+        return try {
+            FileBytes(File(root, rel)).use { a -> pc.open(there.path).use { b -> samePieces(a, b) } }
+        } catch (e: Exception) {
+            if (lostConnection(e)) throw SyncAbort("PC not reachable")
+            false // can't tell: a second copy is better than none
         }
     }
 
@@ -356,6 +370,13 @@ class PhotoBackup(
         }
         return BackupResult(sent, sentBytes, alreadyThere, errors, sentFiles)
     }
+}
+
+/** Compares size and five 64 KB pieces, spread from start to end. */
+fun samePieces(a: Bytes, b: Bytes): Boolean {
+    if (a.size != b.size) return false
+    val n = minOf(65_536L, a.size)
+    return (0..4L).map { (a.size - n) * it / 4 }.distinct().all { a.read(it, n.toInt()).contentEquals(b.read(it, n.toInt())) }
 }
 
 /** Tells the PC which files just arrived complete, so it can shrink them at once instead of waiting. */

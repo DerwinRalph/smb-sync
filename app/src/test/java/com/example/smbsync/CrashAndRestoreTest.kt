@@ -41,6 +41,7 @@ private class CrashPc(val dir: File) : Remote {
         if (f(to).exists()) throw java.io.IOException("exists")
         if (!f(from).renameTo(f(to))) throw java.io.IOException("move failed")
     }
+    override fun open(rel: String): Bytes = FileBytes(f(rel))
     override fun close() { isConnected = false }
 }
 
@@ -165,6 +166,20 @@ class CrashAndRestoreTest {
         repeat(3) { state.delete(); assertEquals(0, run(false).sent) }
         assertEquals(listOf("Camera/a (2).jpg", "Camera/a.jpg"), files(pcDir))
         assertEquals("Camera/a (2).jpg", loadBackedUp(state)["Camera/a.jpg"]!!.target)
+    }
+
+    @Test
+    fun sameNameAndSize_countsAsBackedUpOnlyIfItIsTheSamePhoto() {
+        fun onPc(rel: String, text: String, at: Long) = File(pcDir, rel).apply { parentFile!!.mkdirs(); writeText(text); setLastModified(at) }
+        val raw = "R".repeat(300_000)
+        put("Camera/other.DNG", raw); onPc("Camera/other.DNG", raw.replaceRange(150_000, 150_001, "x"), t0 - 99_999_999)
+        put("Camera/same.DNG", raw); onPc("Camera/same.DNG", raw, t0 - 99_999_999) // copied by hand, date lost
+        put("Camera/empty.jpg", ""); onPc("Camera/empty.jpg", "", 5000)
+        assertEquals(1, run().sent)
+        assertEquals(raw, File(pcDir, "Camera/other (2).DNG").readText())
+        assertEquals(listOf("Camera/empty.jpg", "Camera/other (2).DNG", "Camera/other.DNG", "Camera/same.DNG"), files(pcDir))
+        state.delete() // a recheck finds both again
+        assertEquals(0, run().sent)
     }
 
     @Test

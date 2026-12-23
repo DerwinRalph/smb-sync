@@ -13,8 +13,8 @@ android {
         applicationId = "com.example.smbsync"
         minSdk = 30
         targetSdk = 36
-        versionCode = 9
-        versionName = "2.4.1"
+        versionCode = 10
+        versionName = "2.4.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         manifestPlaceholders["appLabel"] = "SMB Sync"

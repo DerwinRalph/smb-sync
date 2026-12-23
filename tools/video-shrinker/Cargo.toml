@@ -1,6 +1,6 @@
 [package]
 name = "video-shrinker"
-version = "2.4.1"
+version = "2.4.2"
 edition = "2021"
 description = "Watches the photo backup folder and makes 1080p HEVC copies of videos into a separate folder. Never changes the originals."
 
@@ -9,7 +9,7 @@ notify = { version = "9.0.1", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-windows-sys = { version = "0.101.0", features = ["Win32_UI_WindowsAndMessaging", "Win32_System_Console", "Win32_Foundation", "Win32_UI_Shell", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101.0", features = ["Win32_UI_WindowsAndMessaging", "Win32_System_Console", "Win32_Foundation", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_System_Registry"] }
 
 [[bin]]
 # Console version: for --once, --dry-run and watching the log live.

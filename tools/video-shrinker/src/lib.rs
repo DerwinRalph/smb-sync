@@ -1214,7 +1214,9 @@ mod tests {
         fs::create_dir_all(share.join("Not a backup")).unwrap();
         fs::write(share.join("Phone A").join(APP_DIR).join(MARKER), "{}").unwrap();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (_w, rx) = watch_for_requests(&[share.clone()], stop.clone()).unwrap();
+        let (mut _w, _tx, rx) = watch_for_requests(stop.clone()).unwrap();
+        let mut known = Vec::new();
+        assert_eq!(watch_shares(&mut _w, &mut known, &[share.clone()]), [share.clone()]);
 
         // A change inside the share's subfolders doesn't wake us; the note at the top does.
         fs::write(share.join("Phone A").join("IMG_1.jpg"), "x").unwrap();
@@ -1240,6 +1242,67 @@ mod tests {
         assert!(requested_folder(&share.join(REQUEST)).is_none());
         drop(_w);
         fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn folders_shared_later_are_watched_too() {
+        let t = std::env::temp_dir().join(format!("shrinktest-later-{}", std::process::id()));
+        let (a, b) = (t.join("A"), t.join("B"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let (mut w, _tx, rx) = watch_for_requests(Default::default()).unwrap();
+        let mut known = Vec::new();
+        let wait = Duration::from_secs(5);
+        let drain = || while rx.recv_timeout(Duration::from_millis(400)).is_ok() {};
+        watch_shares(&mut w, &mut known, &[a.clone(), t.join("not there")]);
+        assert_eq!(known, [a.clone()]);
+        assert_eq!(watch_shares(&mut w, &mut known, &[a.clone(), b.clone()]), [b.clone()]);
+        fs::write(b.join(REQUEST), "x").unwrap();
+        assert_eq!(rx.recv_timeout(wait).unwrap(), b.join(REQUEST));
+        drain();
+        // The first folder is still watched; one no longer shared isn't, until it is shared again.
+        fs::write(a.join(REQUEST), "x").unwrap();
+        assert_eq!(rx.recv_timeout(wait).unwrap(), a.join(REQUEST));
+        drain();
+        assert!(watch_shares(&mut w, &mut known, &[a.clone()]).is_empty());
+        fs::write(b.join(REQUEST), "y").unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(800)).is_err());
+        assert_eq!(watch_shares(&mut w, &mut known, &[a.clone(), b.clone()]), [b.clone()]);
+        fs::write(b.join(REQUEST), "z").unwrap();
+        assert_eq!(rx.recv_timeout(wait).unwrap(), b.join(REQUEST));
+        drop(w);
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn registry_changes_are_noticed_each_time() {
+        use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
+        let path = format!(r"Software\shrinktest-{}", std::process::id());
+        let reg = |args: &[&str]| assert!(hidden(Command::new("reg")).args(args).output().unwrap().status.success());
+        let full = format!(r"HKCU\{path}");
+        reg(&["add", &full, "/f"]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let th = std::thread::spawn(move || {
+            let mut n = 0;
+            on_key_change(HKEY_CURRENT_USER, &path, || {
+                n += 1;
+                tx.send(n).unwrap();
+                n < 2
+            })
+        });
+        for n in 1..=2 {
+            std::thread::sleep(Duration::from_millis(300));
+            reg(&["add", &full, "/v", &format!("Share{n}"), "/d", "x", "/f"]);
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), n);
+        }
+        th.join().unwrap();
+        reg(&["delete", &full, "/f"]);
+        // The key Windows keeps its shares in can be watched without admin rights.
+        use windows_sys::Win32::System::Registry::*;
+        let name: Vec<u16> = r"SYSTEM\CurrentControlSet\Services\LanmanServer\Shares".encode_utf16().chain([0]).collect();
+        let mut key: HKEY = std::ptr::null_mut();
+        assert_eq!(unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, name.as_ptr(), 0, KEY_NOTIFY, &mut key) }, 0);
+        unsafe { RegCloseKey(key) };
     }
 
     #[test]
@@ -1844,8 +1907,10 @@ pub fn cli(args: &[String], console: bool) -> i32 {
     let mut watcher = None;
     let mut rx = None;
     if !once && !dry {
-        match watch_for_requests(&shared_folders(), stop_flag.clone()) {
-            Ok((w, r)) => {
+        match watch_for_requests(stop_flag.clone()) {
+            Ok((w, tx, r)) => {
+                let w = std::sync::Arc::new(std::sync::Mutex::new(w));
+                follow_shares(w.clone(), tx);
                 watcher = Some(w);
                 rx = Some(r);
             }
@@ -1949,16 +2014,15 @@ pub fn cli(args: &[String], console: bool) -> i32 {
     }
 }
 
-/// Asks Windows to report notes left at the top of these folders (not their subfolders, so ordinary
+/// Listens for notes at the top of the folders given to [`watch_shares`] (not their subfolders, so ordinary
 /// changes elsewhere never wake us). Keep the returned watcher alive for as long as notes should arrive.
 /// A "stop" note (`.smbsync-stop`) sets `stop` at once, which cancels the video being made.
 pub fn watch_for_requests(
-    shares: &[PathBuf],
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> Result<(notify::RecommendedWatcher, std::sync::mpsc::Receiver<PathBuf>), String> {
-    use notify::Watcher;
+) -> Result<(notify::RecommendedWatcher, std::sync::mpsc::Sender<PathBuf>, std::sync::mpsc::Receiver<PathBuf>), String> {
     let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
-    let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+    let out = tx.clone();
+    let w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(ev) = res {
             for p in ev.paths {
                 if p.file_name().map_or(false, |n| n == REQUEST) {
@@ -1970,10 +2034,61 @@ pub fn watch_for_requests(
         }
     })
     .map_err(|e| format!("can't watch the shared folders: {e}"))?;
-    for share in shares {
-        let _ = w.watch(share, notify::RecursiveMode::NonRecursive);
+    Ok((w, out, rx))
+}
+
+/// Makes [w] watch exactly the folders shared now. `known` holds those watched already. Returns the new ones.
+pub fn watch_shares(w: &mut notify::RecommendedWatcher, known: &mut Vec<PathBuf>, shares: &[PathBuf]) -> Vec<PathBuf> {
+    use notify::Watcher;
+    known.retain(|k| shares.contains(k) || {
+        let _ = w.unwatch(k);
+        false
+    });
+    let mut new = Vec::new();
+    for s in shares {
+        if !known.contains(s) && w.watch(s, notify::RecursiveMode::NonRecursive).is_ok() {
+            known.push(s.clone());
+            new.push(s.clone());
+        }
     }
-    Ok((w, rx))
+    new
+}
+
+/// Watches the shared folders, and also those shared later: Windows says when its list of shares changes, so
+/// this costs nothing in between. A note a phone already left in a newly shared folder is passed on.
+fn follow_shares(w: std::sync::Arc<std::sync::Mutex<notify::RecommendedWatcher>>, tx: std::sync::mpsc::Sender<PathBuf>) {
+    use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+    let mut known = Vec::new();
+    watch_shares(&mut w.lock().unwrap(), &mut known, &shared_folders());
+    std::thread::spawn(move || {
+        on_key_change(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\LanmanServer\Shares", || {
+            // Looked at twice, in case Windows was still writing.
+            for wait in [1, 4] {
+                std::thread::sleep(Duration::from_secs(wait));
+                for s in watch_shares(&mut w.lock().unwrap(), &mut known, &shared_folders()) {
+                    let note = s.join(REQUEST);
+                    if note.is_file() {
+                        let _ = tx.send(note);
+                    }
+                }
+            }
+            true
+        });
+    });
+}
+
+/// Calls `f` each time a registry key (or one below it) changes, until `f` returns false. Blocks.
+fn on_key_change(root: windows_sys::Win32::System::Registry::HKEY, path: &str, mut f: impl FnMut() -> bool) {
+    use windows_sys::Win32::System::Registry::*;
+    let name: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    let mut key: HKEY = std::ptr::null_mut();
+    unsafe {
+        if RegOpenKeyExW(root, name.as_ptr(), 0, KEY_NOTIFY, &mut key) != 0 {
+            return;
+        }
+        while RegNotifyChangeKeyValue(key, 1, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, std::ptr::null_mut(), 0) == 0 && f() {}
+        RegCloseKey(key);
+    }
 }
 
 /// The videos a phone has swapped for their small copies, from `<backup>\.smbsync\swapped.tsv`

@@ -210,6 +210,16 @@ class SmbIntegrationTest {
     }
 
     @Test
+    fun sameSizePhotosAreCompared_overRealSmb() {
+        val raw = ByteArray(3_000_000) { (it % 251).toByte() }
+        writePhone("same.dng", raw); writePhone("other.dng", raw)
+        writePc("same.dng", raw); writePc("other.dng", raw.copyOf().also { it[1_500_000] = 99 })
+        val r = Smb(pair()).use { PhotoBackup(phone, it, state).run() }
+        assertEquals(1, r.sent)
+        assertEquals(listOf("other (2).dng", "other.dng", "same.dng"), pcFiles())
+    }
+
+    @Test
     fun oneWayToPc_overRealSmb() {
         writePhone("a.txt", "from phone".toByteArray())
         writePc("pc-only.txt", "stays on pc".toByteArray())

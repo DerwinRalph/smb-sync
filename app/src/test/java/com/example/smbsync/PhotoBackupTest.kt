@@ -50,6 +50,7 @@ private class BackupPc(private val dir: File) : Remote {
     }
     override fun deleteFile(rel: String) = throw AssertionError("backup must never delete ($rel)")
     override fun deleteEmptyDir(rel: String) = throw AssertionError("backup must never delete ($rel)")
+    override fun open(rel: String): Bytes = FileBytes(f(rel))
     override fun close() { isConnected = false }
 }
 
