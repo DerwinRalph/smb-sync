@@ -42,6 +42,8 @@ interface Remote : Closeable {
     fun deleteEmptyDir(rel: String)
     /** Renames [from] to [to] (both inside the base folder); fails if [to] exists. */
     fun move(from: String, to: String): Unit = throw UnsupportedOperationException("move")
+    /** Opens [rel] for reading pieces of it; reads only. */
+    fun open(rel: String): Bytes = throw UnsupportedOperationException("open")
 }
 
 /**
@@ -199,6 +201,26 @@ class Smb(
 
     override fun deleteFile(rel: String) = share.rm(full(rel))
     override fun deleteEmptyDir(rel: String) = share.rmdir(full(rel), false)
+    override fun open(rel: String): Bytes {
+        val f = share.openFile(
+            full(rel), EnumSet.of(AccessMask.GENERIC_READ), null,
+            SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, null
+        )
+        return object : Bytes {
+            override val size = f.fileInformation.standardInformation.endOfFile
+            override fun read(off: Long, n: Int): ByteArray {
+                val b = ByteArray(n)
+                var got = 0
+                while (got < n) {
+                    val r = f.read(b, off + got, got, minOf(n - got, 512 * 1024))
+                    if (r <= 0) throw java.io.EOFException("$rel ended early")
+                    got += r
+                }
+                return b
+            }
+            override fun close() = f.close()
+        }
+    }
     override fun move(from: String, to: String) {
         share.openFile(
             full(from), EnumSet.of(AccessMask.DELETE, AccessMask.GENERIC_READ), null,

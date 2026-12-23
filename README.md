@@ -1,7 +1,7 @@
 # SMB Sync
 
 Android app that backs up a phone's photos and videos to a PC and keeps folders in sync with shared
-folders on a PC over SMB (Windows file sharing), in the spirit of FolderSync. Version 2.1.
+folders on a PC over SMB (Windows file sharing), in the spirit of FolderSync. Version 2.2.
 
 The app has three tabs: **Photos**, **Folders** and **Settings**.
 
@@ -20,6 +20,9 @@ The app has three tabs: **Photos**, **Folders** and **Settings**.
 - **Sync deletions** (optional): a photo deleted on the phone goes to the PC's Recycle Bin, and one deleted on
   the PC goes to the app's trash on the phone. Nothing is deleted when a side can't be read or the other copy
   changed. If more than half of the files go at once, nothing is deleted until you confirm.
+- Shrunk videos keep what the camera wrote (model, lens, location, time zone): it is taken from the original and put
+  into the small copy. Videos swapped by older versions get it back at the next backup.
+- **Last backed up** shows the files of the most recent backup that copied anything.
 - iPhone videos shrink too; their extra spatial-audio track stays only in the original on the PC.
 - **Recheck** every N days compares every file with the PC again (off while Sync deletions is on).
 

@@ -84,6 +84,21 @@ class ProblemsTest {
     }
 
     @Test
+    fun lastBackupSkipsRunsWithNothingNew() {
+        fun e(t: Long, type: LogType, text: String, size: Long = 0) = LogEntry(t, type, size, text)
+        val runs = groupRuns(listOf(
+            e(1, LogType.START, "s"), e(2, LogType.UP, "Camera/older.jpg", 5), e(3, LogType.END, ""),
+            e(10, LogType.START, "s"), e(11, LogType.UP, "Camera/a.MOV", 400), e(12, LogType.CONFLICT, "Camera/b.jpg → Camera/b (2).jpg (PC has a different file with that name)", 9), e(13, LogType.END, ""),
+            e(20, LogType.START, "s"), e(21, LogType.REPLACED, "Camera/a.MOV${SEP}400${SEP}40", 360), e(22, LogType.END, ""),
+            e(30, LogType.START, "s"), e(31, LogType.END, "Everything is backed up"),
+        ), PHOTOS_ID)
+        val b = lastBackup(runs)!!
+        assertEquals(10L, b.time)
+        assertEquals(listOf(Triple("Camera/a.MOV", 400L, 40L), Triple("Camera/b.jpg", 9L, null)), b.files.map { Triple(it.rel, it.size, it.now) })
+        assertNull(lastBackup(runs.takeLast(1)))
+    }
+
+    @Test
     fun stepsWhenThePcAppIsOff() {
         val r = run(LogType.UP to "Camera/1.mp4", LogType.ERROR to errLine(Err.APP_OFF, "", "3 videos waiting to shrink."))
         assertEquals("PC app not running" to true, runResult(r))

@@ -31,6 +31,10 @@ private class ReadOnlyPc(private val dir: File) : Remote {
     }
     override fun upload(rel: String, input: InputStream, mtime: Long, onBytes: (Long) -> Unit, stopped: () -> Boolean) =
         throw AssertionError("swap must not write to the PC")
+    override fun open(rel: String): Bytes {
+        if (!f(rel).exists()) throw java.io.FileNotFoundException(rel)
+        return FileBytes(f(rel))
+    }
     override fun deleteFile(rel: String) = throw AssertionError("swap must not delete on the PC")
     override fun deleteEmptyDir(rel: String) = throw AssertionError("swap must not delete on the PC")
     override fun close() { isConnected = false }
@@ -130,6 +134,50 @@ class VideoSwapTest {
         assertEquals(before, pcSnapshot())
         assertTrue(ledger.isSwappedCopy("Camera/a.mp4", File(phone, "Camera/a.mp4").length(), old))
         assertTrue(swap().plan().isEmpty()) // never twice
+    }
+
+    /** A tiny file laid out like a camera's: picture data first, info at the end. */
+    private fun cameraVideo(name: String) = Mp4.file(Mp4.b("mdat", "picture $name".repeat(20)), Mp4.moov(listOf(Mp4.b("auth", "Galaxy S25"), Mp4.b("\u00a9xyz", "+12.9+080.1/")), Mp4.b("meta", "keys")))
+    private fun smallVideo(name: String) = Mp4.file(Mp4.moov(listOf(Mp4.b("loci", "earth")), null), Mp4.b("mdat", "small $name"))
+
+    @Test
+    fun swapKeepsTheCameraInfo() {
+        val rel = "Camera/v.mp4"
+        val orig = cameraVideo("v"); val copy = smallVideo("v")
+        video(rel, "x", "y")
+        for (d in listOf(phone, pcDir)) File(d, rel).apply { writeBytes(orig); setLastModified(old) }
+        File(pcDir, ".smbsync/1080p/$rel").writeBytes(copy)
+        val e = "{\"rel\":\"$rel\",\"src_size\":${orig.size},\"src_sha256\":\"${sha256(File(phone, rel))}\",\"status\":\"shrunk\",\"out_size\":${copy.size},\"out_sha256\":\"${sha256(File(pcDir, ".smbsync/1080p/$rel"))}\"}\n"
+        File(pcDir, ".smbsync/shrinker/manifest.jsonl").writeText(e)
+        assertEquals(1, swap().run().swapped)
+        val now = File(phone, rel)
+        assertEquals(listOf("auth", "\u00a9xyz", "loci"), Mp4.udta(now))
+        assertTrue(Mp4.text(now).contains("small v") && !Mp4.text(now).contains("picture v"))
+        val s = ledger.all()[rel]!!
+        assertTrue(s.info && s.copySize == now.length() && s.copyMtime == now.lastModified())
+        assertEquals(0, swap().restoreInfo()) // nothing left to restore
+    }
+
+    @Test
+    fun restoresInfoOfVideosSwappedBefore() {
+        val rel = "Camera/old.mp4"
+        File(pcDir, rel).apply { parentFile!!.mkdirs(); writeBytes(cameraVideo("o")) }
+        val f = File(phone, rel).apply { parentFile!!.mkdirs(); writeBytes(smallVideo("o")); setLastModified(old) }
+        ledger.add(SwapLedger.Swap(rel, f.length(), old, File(pcDir, rel).length(), 7))
+        // Changed by the user since: never touched.
+        val mine = File(phone, "Camera/edited.mp4").apply { writeBytes(smallVideo("edited by me")); setLastModified(old) }
+        File(pcDir, "Camera/edited.mp4").writeBytes(cameraVideo("e"))
+        ledger.add(SwapLedger.Swap("Camera/edited.mp4", 5, old, 9, 7))
+        val before = mine.readBytes()
+        val pcBefore = pcSnapshot()
+        assertEquals(1, swap().restoreInfo())
+        assertEquals(listOf("auth", "\u00a9xyz", "loci"), Mp4.udta(f))
+        assertEquals(old, f.lastModified())
+        assertTrue(ledger.isSwappedCopy(rel, f.length(), old)) // still known as ours: not backed up again
+        assertEquals(7L, ledger.all()[rel]!!.at)
+        assertTrue(before.contentEquals(mine.readBytes()))
+        assertEquals(pcBefore, pcSnapshot())
+        assertEquals(0, swap().restoreInfo())
     }
 
     @Test

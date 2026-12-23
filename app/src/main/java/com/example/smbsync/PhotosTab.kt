@@ -39,7 +39,7 @@ fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSettings: ()
     val target = ps.target(settings.pc)
     val storageRoot = remember { Environment.getExternalStorageDirectory().absolutePath }
     var busy by remember { mutableStateOf(false) }
-    // A preview shown either before turning on for the first time (turningOn) or from the Preview button.
+    // Shown before turning on for the first time.
     var preview by remember { mutableStateOf<Result<List<BackupItem>>?>(null) }
     var turningOn by remember { mutableStateOf(false) }
     // Turning on Shrink videos the first time shows what the phone will replace and needs an OK.
@@ -55,7 +55,7 @@ fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSettings: ()
         Scheduler.applyPhotos(ctx, SettingsStore.settings.value.photos)
     }
 
-    /** Lists what a backup would copy. Reads only, and uses a copy of the memory file so nothing is recorded. */
+    /** Before turning on for the first time: lists what a backup would copy. Reads only, and uses a copy of the memory file so nothing is recorded. */
     fun runPreview(then: (Result<List<BackupItem>>) -> Unit) {
         busy = true
         scope.launch {
@@ -66,7 +66,10 @@ fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSettings: ()
                         val tmp = File(ctx.cacheDir, "photo_preview_state.tsv")
                         PairStore.stateFile(PHOTOS_ID).let { if (it.exists()) it.copyTo(tmp, true) else tmp.delete() }
                         try {
-                            PhotoBackup(File(p.phoneFolder), smb, tmp).plan()
+                            val swaps = PairStore.swapLedger().all()
+                            PhotoBackup(File(p.phoneFolder), smb, tmp, swapped = { rel, size, mtime ->
+                                swaps[rel]?.let { it.copySize == size && it.copyMtime == mtime } ?: false // already backed up
+                            }).plan()
                         } finally {
                             tmp.delete()
                         }
@@ -140,9 +143,12 @@ fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSettings: ()
 
     val busyNow = progress != null
     // The last run's steps, read from its log.
-    val last by produceState<LogRun?>(null, ps.lastRun, busyNow) {
-        value = withContext(Dispatchers.IO) { groupRuns(SyncLog(PairStore.logFile(PHOTOS_ID)).read(), PHOTOS_ID).lastOrNull { it.end != null } }
+    val runs by produceState<List<LogRun>>(emptyList(), ps.lastRun, busyNow) {
+        value = withContext(Dispatchers.IO) { groupRuns(SyncLog(PairStore.logFile(PHOTOS_ID)).read(), PHOTOS_ID) }
     }
+    val last = runs.lastOrNull { it.end != null }
+    val lastFiles = remember(runs) { lastBackup(runs) }
+    var showFiles by remember { mutableStateOf(false) }
 
     Page("Photos", actions = { TextButton(onClick = openLog) { Text("Log") } }) {
         if (!hasStorage) Notice("Storage permission needed", "Allow \"All files access\" to read your photos.", "Open settings", grantStorage)
@@ -186,7 +192,7 @@ fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSettings: ()
                         else {
                             OutlinedButton(enabled = pcReady && ps.configured, onClick = { Scheduler.syncNow(ctx, PHOTOS_ID) }) { Text("Back up now") }
                             Spacer(Modifier.width(4.dp))
-                            TextButton(enabled = pcReady && !busy, onClick = { turningOn = false; runPreview { preview = it } }) { Text("Preview") }
+                            if (lastFiles != null) TextButton(onClick = { showFiles = true }) { Text("Last backed up") }
                         }
                     }
                 }
@@ -222,6 +228,7 @@ fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSettings: ()
         }
     }
 
+    if (showFiles && lastFiles != null) LastBackupSheet(lastFiles, ps.phoneFolder) { showFiles = false }
     open?.let { p ->
         val held = p.err == Err.HELD
         ProblemSheet(
@@ -242,7 +249,7 @@ fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSettings: ()
         val close = { preview = null; turningOn = false }
         AlertDialog(
             onDismissRequest = close,
-            title = { Text(if (turningOn) "Turn on photo backup?" else "Preview") },
+            title = { Text("Turn on photo backup?") },
             text = {
                 Column {
                     if (items == null) Text(friendlyError(res.exceptionOrNull()!!), color = MaterialTheme.colorScheme.error)
@@ -264,7 +271,7 @@ fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSettings: ()
                         if (items.isNotEmpty()) {
                             Spacer(Modifier.height(8.dp))
                             LazyColumn(Modifier.height(360.dp)) {
-                                items(items.take(300), key = { it.rel }) { PreviewRow(ps.phoneFolder, it) }
+                                items(items.take(300), key = { it.rel }) { FileRow(ps.phoneFolder, it.rel, fmtBytes(it.size), if (it.renamed) "Saved as ${it.target.substringAfterLast('/')}" else null) }
                                 if (items.size > 300) item { Text("${items.size - 300} more", style = small, color = dim) }
                             }
                         }
@@ -441,14 +448,48 @@ private fun FreeUpSpace(ps: PhotoSettings, target: SyncPair, ask: Boolean, onAsk
 private fun isVideoName(name: String) = name.substringAfterLast('.', "").lowercase() in
     setOf("mp4", "mov", "mkv", "webm", "3gp", "avi", "m4v")
 
-/** One file in the backup preview: thumbnail, name, folder and size. Tapping opens it in the phone's viewer. */
+/** A file sent by a backup, and its size on the phone now if its video was replaced by the small copy. */
+class SentFile(val rel: String, val size: Long, val now: Long?)
+class SentFiles(val time: Long, val files: List<SentFile>)
+
+/** What the most recent backup that copied anything sent; later "nothing new" runs don't count. */
+fun lastBackup(runs: List<LogRun>): SentFiles? {
+    val run = runs.lastOrNull { it.of(LogType.UP, LogType.CONFLICT).isNotEmpty() } ?: return null
+    val small = runs.filter { it.time >= run.time }.flatMap { it.of(LogType.REPLACED) }
+        .associate { it.text.split(SEP).let { p -> p[0] to p.getOrNull(2)?.toLongOrNull() } }
+    return SentFiles(run.time, run.of(LogType.UP, LogType.CONFLICT).map {
+        val rel = if (it.type == LogType.CONFLICT) it.text.substringBefore(" → ") else it.text
+        SentFile(rel, it.size, small[rel])
+    })
+}
+
 @Composable
-private fun PreviewRow(root: String, item: BackupItem) {
+private fun LastBackupSheet(b: SentFiles, root: String, onDismiss: () -> Unit) {
+    val ctx = LocalContext.current
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(Modifier.padding(horizontal = 20.dp)) {
+            Text("Last backed up", style = MaterialTheme.typography.titleLarge)
+            Text(
+                "${dayLabel(ctx, b.time)}, ${plural(b.files.size, "file")}, ${fmtBytes(b.files.sumOf { it.size })}",
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(10.dp))
+            LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
+                items(b.files.take(500)) { FileRow(root, it.rel, fmtBytes(it.size) + if (it.now != null) ", now ${fmtBytes(it.now)} on this phone" else "") }
+                if (b.files.size > 500) item { Text("${b.files.size - 500} more in the log", Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodyMedium) }
+            }
+        }
+    }
+}
+
+/** One phone file: thumbnail, name, folder and [detail]. Tapping opens it in the phone's viewer. */
+@Composable
+private fun FileRow(root: String, rel: String, detail: String, warning: String? = null) {
     val ctx = LocalContext.current
     val cs = MaterialTheme.colorScheme
-    val file = remember(item.rel) { File(root, item.rel) }
-    var thumb by remember(item.rel) { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
-    LaunchedEffect(item.rel) {
+    val file = remember(rel) { File(root, rel) }
+    var thumb by remember(rel) { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
+    LaunchedEffect(rel) {
         thumb = withContext(Dispatchers.IO) {
             try {
                 val size = android.util.Size(192, 192)
@@ -472,14 +513,12 @@ private fun PreviewRow(root: String, item: BackupItem) {
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(file.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
-            val folder = item.rel.substringBeforeLast('/', "")
+            val folder = rel.substringBeforeLast('/', "")
             Text(
-                listOfNotNull(folder.ifEmpty { null }, fmtBytes(item.size)).joinToString(", "),
+                listOfNotNull(folder.ifEmpty { null }, detail).joinToString(", "),
                 style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant,
             )
-            if (item.renamed) Text(
-                "Saved as ${item.target.substringAfterLast('/')}", style = MaterialTheme.typography.bodySmall, color = cs.error,
-            )
+            if (warning != null) Text(warning, style = MaterialTheme.typography.bodySmall, color = cs.error)
         }
     }
 }
@@ -491,7 +530,7 @@ private fun openOnPhone(ctx: android.content.Context, f: File) {
         val mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase()) ?: "*/*"
         ctx.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
     } catch (e: Exception) {
-        android.widget.Toast.makeText(ctx, "Can't open ${f.name}: ${e.message}", android.widget.Toast.LENGTH_SHORT).show()
+        android.widget.Toast.makeText(ctx, if (f.exists()) "No app can open ${f.name}" else "${f.name} is no longer on this phone", android.widget.Toast.LENGTH_SHORT).show()
     }
 }
 

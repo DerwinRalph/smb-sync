@@ -406,6 +406,8 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                         }
                     }
                     swap = swapper.run()
+                    val restored = swapper.restoreInfo()
+                    if (restored > 0) logger.add(LogType.INFO, "Restored camera info in ${plural(restored, "video")}")
                     left = stillBig().also { l ->
                         l.failed.forEach { rel ->
                             val e = after[rel]
