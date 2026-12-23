@@ -23,5 +23,5 @@ local.properties
 # Rust build output (tools/video-shrinker)
 target/
 
-# Built programs to hand out (SMBSyncShrinker.exe)
+# Built programs to hand out (SMBSyncShrinkerSetup.exe)
 /dist/

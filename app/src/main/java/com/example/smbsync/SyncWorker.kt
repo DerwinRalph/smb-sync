@@ -582,7 +582,7 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                 return true // that pass is done
             } else if (!seenWork && now - start > 30_000) {
                 logger.add(LogType.INFO, if (answered) "The PC didn't start shrinking; freeing up what is ready"
-                else "The PC app isn't running: sign in to the PC, or install SMBSyncShrinker.exe on it")
+                else "The PC app isn't running: sign in to the PC, or install the SMB Sync PC app on it")
                 return answered
             }
             if (now - start > 2 * 3_600_000L) return answered

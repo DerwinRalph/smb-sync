@@ -1,6 +1,6 @@
 [package]
 name = "video-shrinker"
-version = "2.3.0"
+version = "2.4.0"
 edition = "2021"
 description = "Watches the photo backup folder and makes 1080p HEVC copies of videos into a separate folder. Never changes the originals."
 
@@ -17,7 +17,7 @@ name = "shrinker"
 path = "src/main.rs"
 
 [[bin]]
-# The one file users download: double-click to install, runs with no window, starts with Windows.
+# What the setup installs: no window, starts with Windows.
 name = "SMBSyncShrinker"
 path = "src/standalone.rs"
 

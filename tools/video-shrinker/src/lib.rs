@@ -1446,8 +1446,6 @@ const USAGE: &str = "video-shrinker: makes 1080p copies of backed-up videos. Nev
   shrinker              keep watching (looks for new videos every minute)
   shrinker --once       one pass, then exit
   shrinker --dry-run    list what a pass would do, write nothing
-  shrinker --install    install SMBSyncShrinker.exe for this user and start it (same as double-clicking it)
-  shrinker --uninstall  stop it, remove it from Windows startup and Settings > Apps
 
 No setup is needed: it works on every photo backup folder the SMB Sync app has set up on this PC's
 shared folders (they contain .smbsync\\backup.json). Copies go to <backup folder>\\.smbsync\\1080p.
@@ -1461,19 +1459,10 @@ Optional shrinker.ini next to the program (all lines optional):
   source = D:\\Some folder        (only to name one folder by hand instead)
   output = D:\\Some other folder  (copies for that source; default <source>\\.smbsync\\1080p)";
 
-const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_NAME: &str = "SMB Sync video shrinker";
-const UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\SMBSyncShrinker";
 pub const EXE_NAME: &str = "SMBSyncShrinker.exe";
 
 fn exe_dir() -> PathBuf {
     std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(|| ".".into())
-}
-
-/// Per-user install folder: %LOCALAPPDATA%\Programs\SMB Sync Shrinker (no admin rights needed).
-pub fn install_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("Programs").join("SMB Sync Shrinker")
 }
 
 /// The photo backup folders to work on this pass.
@@ -1575,97 +1564,18 @@ fn tools(cfg: &mut Config) {
     }
 }
 
-/// Installs ffmpeg with winget (in a visible window, so progress shows) and returns it once found.
-pub fn install_ffmpeg() -> Result<(PathBuf, PathBuf), String> {
-    let has_winget = hidden(Command::new("winget")).arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
-    if !has_winget {
-        return Err(FFMPEG_MANUAL.into());
-    }
-    let status = Command::new("winget")
-        .args(["install", "--id", "Gyan.FFmpeg", "-e", "--source", "winget", "--accept-source-agreements", "--accept-package-agreements"])
-        .status()
-        .map_err(|e| format!("couldn't run winget: {e}"))?;
-    find_ffmpeg().ok_or_else(|| {
-        format!(
-            "winget finished (exit code {}) but ffmpeg still wasn't found.\n\n{FFMPEG_MANUAL}",
-            status.code().unwrap_or(-1)
-        )
-    })
-}
-
 pub const FFMPEG_MANUAL: &str = "Install ffmpeg by hand:\n  1. Download \"ffmpeg-release-full.7z\" from https://www.gyan.dev/ffmpeg/builds/\n  \
-    2. Extract it and copy ffmpeg.exe and ffprobe.exe from its bin folder to C:\\ffmpeg\\bin\n  3. Start this again.";
+    2. Extract it and copy ffmpeg.exe and ffprobe.exe from its bin folder to C:\\ffmpeg\\bin\n  3. Start this again.\n\nOr run the setup again and tick \"Install ffmpeg\".";
 
 pub fn has_nvenc(cfg: &Config) -> Result<(), String> {
     let o = hidden(Command::new(&cfg.ffmpeg)).args(["-hide_banner", "-encoders"]).output().map_err(|_| {
-        "ffmpeg isn't installed. Open PowerShell and run:\n\n    winget install Gyan.FFmpeg\n\nthen start this again \
-         (or double-click SMBSyncShrinker.exe, which offers to install it).".to_string()
+        format!("ffmpeg isn't installed.\n\n{FFMPEG_MANUAL}")
     })?;
     if String::from_utf8_lossy(&o.stdout).contains("hevc_nvenc") {
         Ok(())
     } else {
         Err("This PC's ffmpeg can't use an NVIDIA graphics card for HEVC (hevc_nvenc). An NVIDIA card and a full ffmpeg build are needed.".into())
     }
-}
-
-fn reg(args: &[&str]) -> bool {
-    hidden(Command::new("reg")).args(args).output().map(|o| o.status.success()).unwrap_or(false)
-}
-
-pub fn is_installed() -> bool {
-    reg(&["query", RUN_KEY, "/v", RUN_NAME])
-}
-
-/// Stops other running copies of the standalone program (never this process).
-fn stop_others() {
-    let _ = hidden(Command::new("taskkill"))
-        .args(["/F", "/IM", EXE_NAME, "/FI"])
-        .arg(format!("PID ne {}", std::process::id()))
-        .output();
-}
-
-/// Copies this program to the install folder, starts it with Windows (this user only, no admin), lists it
-/// under Settings → Apps, and starts it now.
-pub fn install(cfg: &Config) -> Result<String, String> {
-    has_nvenc(cfg)?;
-    let dir = install_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
-    let exe = dir.join(EXE_NAME);
-    stop_others();
-    let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    if fs::canonicalize(&me).ok() != fs::canonicalize(&exe).ok() {
-        // The old copy may take a moment to exit.
-        let mut copied = Err(std::io::Error::other("not tried"));
-        for _ in 0..10 {
-            copied = fs::copy(&me, &exe);
-            if copied.is_ok() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(300));
-        }
-        copied.map_err(|e| format!("can't copy the program to {}: {e}", exe.display()))?;
-    }
-    let quoted = format!("\"{}\"", exe.display());
-    let run_cmd = format!("{quoted} --background");
-    let uninstall_cmd = format!("{quoted} --uninstall");
-    let version = env!("CARGO_PKG_VERSION");
-    let ok = reg(&["add", RUN_KEY, "/v", RUN_NAME, "/t", "REG_SZ", "/f", "/d", &run_cmd])
-        && reg(&["add", UNINSTALL_KEY, "/v", "DisplayName", "/t", "REG_SZ", "/f", "/d", "SMB Sync video shrinker"])
-        && reg(&["add", UNINSTALL_KEY, "/v", "DisplayVersion", "/t", "REG_SZ", "/f", "/d", version])
-        && reg(&["add", UNINSTALL_KEY, "/v", "Publisher", "/t", "REG_SZ", "/f", "/d", "SMB Sync"])
-        && reg(&["add", UNINSTALL_KEY, "/v", "DisplayIcon", "/t", "REG_SZ", "/f", "/d", &quoted])
-        && reg(&["add", UNINSTALL_KEY, "/v", "InstallLocation", "/t", "REG_SZ", "/f", "/d", &dir.display().to_string()])
-        && reg(&["add", UNINSTALL_KEY, "/v", "UninstallString", "/t", "REG_SZ", "/f", "/d", &uninstall_cmd])
-        && reg(&["add", UNINSTALL_KEY, "/v", "NoModify", "/t", "REG_DWORD", "/f", "/d", "1"])
-        && reg(&["add", UNINSTALL_KEY, "/v", "NoRepair", "/t", "REG_DWORD", "/f", "/d", "1"]);
-    if !ok {
-        return Err("Windows refused to add it to startup".into());
-    }
-    hidden(Command::new(&exe)).arg("--background").spawn().map_err(|e| format!("couldn't start it: {e}"))?;
-    Ok(format!(
-        "Installed. The video shrinker now runs in the background and starts whenever you log in.\n\n{}\n\nRemove it any time from Settings → Apps.",
-        watching_text(cfg)
-    ))
 }
 
 pub fn watching_text(cfg: &Config) -> String {
@@ -1707,42 +1617,43 @@ pub fn other_running() -> bool {
     .unwrap_or(false)
 }
 
-/// Starts the installed copy in the background.
-pub fn start_installed() -> bool {
-    hidden(Command::new(install_dir().join(EXE_NAME))).arg("--background").spawn().is_ok()
+/// Starts this program again in the background and says whether it stayed up (it stops at once if ffmpeg is missing).
+pub fn start_background() -> bool {
+    let Ok(me) = std::env::current_exe() else { return false };
+    let Ok(mut c) = hidden(Command::new(me)).arg("--background").spawn() else { return false };
+    std::thread::sleep(Duration::from_millis(2500));
+    matches!(c.try_wait(), Ok(None))
 }
 
-/// Stops it, removes it from startup and from Settings → Apps, and deletes the installed program.
-/// Copies already made stay in each backup's .smbsync folder.
-pub fn uninstall() -> String {
-    stop_others();
-    reg(&["delete", RUN_KEY, "/v", RUN_NAME, "/f"]);
-    reg(&["delete", UNINSTALL_KEY, "/f"]);
-    let dir = install_dir();
-    // This program may be the installed copy, which can't delete itself while running: a short-lived
-    // cmd removes the folder after we exit.
-    if dir.join(EXE_NAME).exists() {
-        let _ = hidden(Command::new("cmd"))
-            .args(["/C", "ping", "-n", "3", "127.0.0.1", ">nul", "&", "rmdir", "/S", "/Q"])
-            .arg(&dir)
-            .spawn();
+/// What the setup wizard shows about this PC, as an ini file: the ffmpeg that would be used ("" = none), whether
+/// it can use the graphics card, whether there is an NVIDIA encoder at all, and the photo backups found.
+pub fn setup_check() -> String {
+    let cfg = default_config();
+    let found = find_ffmpeg().map(|f| f.0);
+    let gpu = std::env::var_os("SystemRoot").is_some_and(|w| Path::new(&w).join("System32").join("nvEncodeAPI64.dll").is_file());
+    let folders = backup_folders(&cfg).unwrap_or_default();
+    let mut s = format!(
+        "[pc]\r\nffmpeg={}\r\nusable={}\r\nnvidia={}\r\nfolders={}\r\n",
+        found.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+        found.as_ref().is_some_and(|p| encoders_ok(p)) as u8, gpu as u8, folders.len()
+    );
+    for (i, l) in folders.iter().enumerate() {
+        s += &format!("folder{}={}\r\n", i + 1, l.src.display().to_string().trim_start_matches(r"\\?\"));
     }
-    "Uninstalled. It no longer runs or starts with Windows.\nVideo copies already made stay in each backup's hidden .smbsync folder.".into()
+    s
 }
 
 /// Shared by the console and background programs. Returns the process exit code.
 pub fn cli(args: &[String], console: bool) -> i32 {
     let mut config: Option<PathBuf> = None;
-    let (mut once, mut dry, mut inst, mut uninst) = (false, false, false, false);
+    let (mut once, mut dry) = (false, false);
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--config" => config = it.next().map(PathBuf::from),
             "--once" => once = true,
             "--dry-run" => dry = true,
-            "--install" => inst = true,
             "--background" => {}
-            "--uninstall" => uninst = true,
             _ => {
                 if console {
                     println!("{USAGE}");
@@ -1772,19 +1683,6 @@ pub fn cli(args: &[String], console: bool) -> i32 {
     };
     let mut cfg = cfg;
     tools(&mut cfg);
-    if uninst {
-        println!("{}", uninstall());
-        return 0;
-    }
-    if inst {
-        return match install(&cfg) {
-            Ok(m) => {
-                println!("{m}");
-                0
-            }
-            Err(e) => fail(e),
-        };
-    }
     // One shrinker per PC (a dry run writes nothing, so it may run next to it).
     let _instance = if dry {
         None

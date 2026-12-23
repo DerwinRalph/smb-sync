@@ -59,28 +59,30 @@ says `"paused": true` until **Resume**.
 - Only one copy runs per output folder (lock file).
 - ffmpeg runs at below-normal priority, one video at a time.
 
-## For users: one file
+## For users: the setup
 
-`SMBSyncShrinker.exe` is all a user needs (plus an NVIDIA GPU). ffmpeg is found wherever it usually lives
-(next to the program, PATH, winget, Chocolatey, Scoop, `C:\ffmpeg\bin`), preferring a build with `hevc_nvenc`;
-if there is none, the installer offers to run `winget install Gyan.FFmpeg` for you:
+`SMBSyncShrinkerSetup.exe` is all a user needs (plus an NVIDIA GPU). It checks the PC first (graphics card, ffmpeg,
+photo backups found), lets you choose the folder, whether it starts with Windows, and, if ffmpeg is missing, whether to
+install it (`winget install Gyan.FFmpeg`). No administrator rights. Running a newer setup updates in place and keeps
+the choices; it also replaces versions before 2.4, which installed themselves.
 
 1. In the SMB Sync app, turn on **Photo backup**. Its first backup leaves `.smbsync\backup.json` in the PC folder.
-2. On the PC, double-click `SMBSyncShrinker.exe` → **Yes**. It copies itself to
-   `%LOCALAPPDATA%\Programs\SMB Sync Shrinker`, starts with Windows (no admin rights, no window) and appears
-   in **Settings → Apps**, where it can be uninstalled.
+2. On the PC, run the setup. The app has no window; its Start menu entry shows what it is doing. Uninstall it from
+   **Settings → Apps**; that also offers to remove ffmpeg if the setup installed it. Backups are never touched.
 3. Nothing to configure: when it starts it looks through this PC's shared folders (4 levels deep) for backup
    folders with that marker, and skips any the phone has switched off (`"enabled": false`). After that it sleeps until a phone
    leaves a `.smbsync-request` note at the top of a shared folder (written after each backup that copied
    files); Windows reports the note at once and only that backup folder is processed. Nothing runs on a timer.
 
 Copies go to `<backup folder>\.smbsync\1080p\`, the live status to `<backup folder>\.smbsync\status.json`.
-Double-click it again to see what it's working on or to uninstall.
+ffmpeg is found wherever it usually lives (next to the program, PATH, winget, Chocolatey, Scoop, `C:\ffmpeg\bin`),
+preferring a build with `hevc_nvenc`.
 
 ## Build and run
 
 ```powershell
-cargo build --release
+.\installer\build.ps1     # the program and dist\SMBSyncShrinkerSetup.exe; needs Rust and Inno Setup 6.7
+cargo build --release     # only the program
 ```
 
 Make `shrinker.ini` next to the program (or pass `--config FILE`):
