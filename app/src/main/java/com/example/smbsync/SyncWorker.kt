@@ -38,29 +38,30 @@ object Scheduler {
     private fun manualName(id: String) = "manual-$id"
 
     private fun timedTag(id: String) = "timed-$id"
+    private const val WATCH = "watch-photos"
 
     private fun constraints(pair: SyncPair) = Constraints.Builder()
         .setRequiredNetworkType(if (pair.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
         .setRequiresCharging(pair.chargingOnly)
-        .build()
 
-    /** (Re)registers or removes the background schedule for a pair. */
+    /** (Re)registers or removes the background schedule for a pair, or for photo backup ([PhotoSettings.schedule]). */
     fun apply(ctx: Context, pair: SyncPair) {
         val wm = WorkManager.getInstance(ctx)
         wm.cancelAllWorkByTag(timedTag(pair.id))
+        if (pair.id == PHOTOS_ID) wm.cancelAllWorkByTag(WATCH)
+        // Watching for photos also looks now and then, for anything taken while the PC was off.
+        val every = when (pair.schedType) { SchedType.INTERVAL -> maxOf(15, pair.intervalMin); SchedType.NEW_PHOTOS -> 360L; else -> 0L }
+        if (every > 0) {
+            val req = PeriodicWorkRequestBuilder<SyncWorker>(every, TimeUnit.MINUTES)
+                .setConstraints(constraints(pair).build())
+                .setInputData(workDataOf("pairId" to pair.id))
+                .build()
+            wm.enqueueUniquePeriodicWork(periodicName(pair.id), ExistingPeriodicWorkPolicy.UPDATE, req)
+        } else wm.cancelUniqueWork(periodicName(pair.id))
         when (pair.schedType) {
-            SchedType.MANUAL -> wm.cancelUniqueWork(periodicName(pair.id))
-            SchedType.INTERVAL -> {
-                val req = PeriodicWorkRequestBuilder<SyncWorker>(maxOf(15, pair.intervalMin), TimeUnit.MINUTES)
-                    .setConstraints(constraints(pair))
-                    .setInputData(workDataOf("pairId" to pair.id))
-                    .build()
-                wm.enqueueUniquePeriodicWork(periodicName(pair.id), ExistingPeriodicWorkPolicy.UPDATE, req)
-            }
-            SchedType.DAILY -> {
-                wm.cancelUniqueWork(periodicName(pair.id))
-                scheduleNextTimed(ctx, pair)
-            }
+            SchedType.DAILY -> scheduleNextTimed(ctx, pair)
+            SchedType.NEW_PHOTOS -> watchPhotos(ctx, pair)
+            else -> {}
         }
     }
 
@@ -73,11 +74,25 @@ object Scheduler {
         val next = nextDailyTime(now + 60_000, pair.dailyAt, pair.days) ?: return
         val req = OneTimeWorkRequestBuilder<SyncWorker>()
             .setInitialDelay(next - now, TimeUnit.MILLISECONDS)
-            .setConstraints(constraints(pair))
+            .setConstraints(constraints(pair).build())
             .addTag(timedTag(pair.id))
             .setInputData(workDataOf("pairId" to pair.id, "timed" to true))
             .build()
         WorkManager.getInstance(ctx).enqueueUniqueWork("timed-${pair.id}-${next / 60_000}", ExistingWorkPolicy.KEEP, req)
+    }
+
+    /**
+     * One run a minute after the last new photo or video (at most ten after the first). Android does the watching;
+     * this app isn't running meanwhile. Each such run queues the next one, under a new name for the same reason as above.
+     */
+    fun watchPhotos(ctx: Context, pair: SyncPair) {
+        val c = constraints(pair)
+            .addContentUriTrigger(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true)
+            .addContentUriTrigger(android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true)
+            .setTriggerContentUpdateDelay(1, TimeUnit.MINUTES).setTriggerContentMaxDelay(10, TimeUnit.MINUTES)
+        val req = OneTimeWorkRequestBuilder<SyncWorker>().setConstraints(c.build()).addTag(WATCH)
+            .setInputData(workDataOf("pairId" to pair.id, "watch" to true)).build()
+        WorkManager.getInstance(ctx).enqueueUniqueWork("$WATCH-${System.currentTimeMillis()}", ExistingWorkPolicy.KEEP, req)
     }
 
     fun remove(ctx: Context, id: String) {
@@ -87,34 +102,20 @@ object Scheduler {
         wm.cancelAllWorkByTag(timedTag(id))
     }
 
-    /** [retry] also asks the PC to try the videos it failed on again; [restore] only restores video info. */
-    fun syncNow(ctx: Context, id: String, allowDeletes: Boolean = false, retry: Boolean = false, restore: Boolean = false) {
+    /** [retry] also asks the PC to try the videos it failed on again; [restore] only restores video info;
+     * [takeOver] makes this the phone the PC folder belongs to. */
+    fun syncNow(ctx: Context, id: String, allowDeletes: Boolean = false, retry: Boolean = false, restore: Boolean = false, takeOver: Boolean = false) {
         SyncStatus.set(id, Progress("Starting…"))
         val req = OneTimeWorkRequestBuilder<SyncWorker>()
             .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-            .setInputData(workDataOf("pairId" to id, "manual" to true, "allowDeletes" to allowDeletes, "retry" to retry, "restore" to restore))
+            .setInputData(workDataOf("pairId" to id, "manual" to true, "allowDeletes" to allowDeletes, "retry" to retry, "restore" to restore, "takeOver" to takeOver))
             .build()
         WorkManager.getInstance(ctx).enqueueUniqueWork(manualName(id), ExistingWorkPolicy.REPLACE, req)
     }
 
     /** (Re)registers or removes the automatic photo backup. */
-    fun applyPhotos(ctx: Context, ps: PhotoSettings) {
-        val wm = WorkManager.getInstance(ctx)
-        if (!ps.auto) {
-            wm.cancelUniqueWork(periodicName(PHOTOS_ID))
-            return
-        }
-        val req = PeriodicWorkRequestBuilder<SyncWorker>(maxOf(15, ps.intervalMin), TimeUnit.MINUTES)
-            .setConstraints(
-                Constraints.Builder()
-                    .setRequiredNetworkType(if (ps.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
-                    .setRequiresCharging(ps.chargingOnly)
-                    .build()
-            )
-            .setInputData(workDataOf("pairId" to PHOTOS_ID))
-            .build()
-        wm.enqueueUniquePeriodicWork(periodicName(PHOTOS_ID), ExistingPeriodicWorkPolicy.UPDATE, req)
-    }
+    fun applyPhotos(ctx: Context, ps: PhotoSettings) =
+        apply(ctx, ps.schedule().let { if (ps.auto) it else it.copy(schedType = SchedType.MANUAL) })
 
     fun stop(ctx: Context, id: String) {
         WorkManager.getInstance(ctx).cancelUniqueWork(manualName(id))
@@ -189,8 +190,34 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
     /** Logs why a run ended early. Being away from the PC is normal for scheduled runs, so that isn't a problem. */
     private fun failed(e: Exception, log: RunLog, manual: Boolean) {
         val err = runErr(e) ?: return
+        if (err == Err.PC_UNREACHABLE && manual && !isStopped) findPc()?.let { return log.problem(Err.PC_MOVED, "", it) }
         if (isStopped || (err == Err.PC_UNREACHABLE && !manual)) return
         log.problem(err, "", if (e is SyncAbort) e.message ?: "" else rawError(e))
+    }
+
+    /** Remembers the saved PC's Windows name, to find it again if its address ever changes. */
+    private fun learnPcName() {
+        val pc = SettingsStore.settings.value.pc
+        if (pc.name.isNotEmpty() || !pc.isSet || ':' in pc.host) return
+        val name = Discovery.nameOf(pc.host) ?: return
+        SettingsStore.update { if (it.pc.host == pc.host) it.copy(pc = it.pc.copy(name = name)) else it }
+    }
+
+    /**
+     * The saved PC's new address, if a PC with its name answers at another one. Only looked for when the user
+     * started the run, and only used after they agree: another network could have a PC with the same name.
+     */
+    private fun findPc(): String? {
+        val pc = SettingsStore.settings.value.pc
+        val mine = if (pairId == PHOTOS_ID) true else PairStore.get(pairId)?.ownPc == false
+        if (!mine || pc.name.isEmpty()) return null
+        SyncStatus.set(pairId, Progress("Looking for ${pc.name} on this network…"))
+        return try {
+            kotlinx.coroutines.runBlocking { Discovery.scan(applicationContext) }
+                .filter { it.name.equals(pc.name, true) && it.ip != pc.host }.singleOrNull()?.ip
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun progressNotification(title: String, text: String, percent: Int = -1) =
@@ -220,7 +247,10 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
         val manual = inputData.getBoolean("manual", false)
         val pair = if (photos) null else PairStore.get(id) ?: return Result.success()
         if (photos && !manual && !SettingsStore.settings.value.photos.auto) return Result.success()
-        if (!active.add(id)) return Result.success() // this pair is already syncing
+        if (!active.add(id)) { // this pair is already syncing
+            queueNext(ctx, id)
+            return Result.success()
+        }
         try {
             channels()
             var foreground = false
@@ -246,11 +276,17 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
         } finally {
             active.remove(id)
             SyncStatus.clear(id)
-            if (inputData.getBoolean("timed", false)) {
-                PairStore.get(id)?.takeIf { it.schedType == SchedType.DAILY }?.let { Scheduler.scheduleNextTimed(ctx, it) }
-            }
+            queueNext(ctx, id)
         }
         return Result.success()
+    }
+
+    /** After a run at a set time, or started by a new photo: queues the next one, if that is still the schedule. */
+    private fun queueNext(ctx: Context, id: String) {
+        val p = if (id == PHOTOS_ID) SettingsStore.settings.value.photos.takeIf { it.auto }?.schedule() else PairStore.get(id)
+        if (p == null) return
+        if (inputData.getBoolean("timed", false) && p.schedType == SchedType.DAILY) Scheduler.scheduleNextTimed(ctx, p)
+        if (inputData.getBoolean("watch", false) && p.schedType == SchedType.NEW_PHOTOS) Scheduler.watchPhotos(ctx, p)
     }
 
     // ---- Gallery / media index: Android only learns about files written by this app if told.
@@ -327,7 +363,7 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                 VideoSwap(
                     java.io.File(ps.phoneFolder), smb, PairStore.swapLedger(), swapTrash(), log::add,
                     { p -> SyncStatus.set(PHOTOS_ID, p) }, { isStopped }, scanned = { f -> scan(f.path) },
-                ).restoreInfo()
+                ).restoreInfo().also { if (it > 0) putSwapList(smb, PairStore.swapLedger(), emptySet(), System.currentTimeMillis()) }
             }
             val done = if (n == 0) "No video info was missing" else "Restored info in ${plural(n, "video")}"
             log.add(LogType.END, if (isStopped) "Stopped. $done" else done)
@@ -348,37 +384,51 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
         var ok: Boolean
         var msg: String
         try {
-            if (!settings.pc.isSet || cleanShare(settings.pc.share).isEmpty()) throw SyncAbort("No PC saved – set it up in Settings")
+            if (!settings.pc.isSet || cleanShare(ps.pcShare).isEmpty()) throw SyncAbort("No PC saved – set it up in Settings")
             if (!ps.configured) throw SyncAbort("Photo backup is not set up yet")
-            // Now and then compare every file with the PC again, so files removed there are copied back.
-            val now = System.currentTimeMillis()
-            // (Not with two-way deletes: there a file missing on the PC means "deleted", not "copy it back".)
-            if (!ps.syncDeletes && ps.recheckDays > 0 && now - ps.lastRecheck >= ps.recheckDays * 86_400_000L) {
-                if (ps.lastRecheck > 0) logger.add(LogType.INFO, "Rechecking every file with the PC (every ${ps.recheckDays} days)")
-                PairStore.resetState(PHOTOS_ID)
-                SettingsStore.update { it.copy(photos = it.photos.copy(lastRecheck = now)) }
-            }
             if (!android.os.Environment.isExternalStorageManager())
                 throw SyncAbort("\"All files access\" permission is not granted")
             val ledger = PairStore.swapLedger()
-            val swaps = ledger.all()
+            val root = java.io.File(ps.phoneFolder)
+            val stateFile = PairStore.stateFile(PHOTOS_ID)
             var swap: SwapResult? = null
             var dels: DeleteResult? = null
             var left: ShrinkLeft? = null
             var pcSilent = false
             val r = Smb(ps.target(settings.pc), { SettingsStore.settings.value.uploadLimitBytes }).use { smb ->
-                // Two-way deletes first, so a file deleted on one side isn't copied back from the other.
-                if (ps.syncDeletes) {
-                    SyncStatus.set(PHOTOS_ID, Progress("Checking for deleted files…"))
-                    dels = DeleteSync(
-                        java.io.File(ps.phoneFolder), smb, PairStore.stateFile(PHOTOS_ID), deletedTrash(), logger::add,
-                        { isStopped }, keepMs = ps.deletedKeepDays * 86_400_000L,
-                        allowMany = inputData.getBoolean("allowDeletes", false),
-                        swapped = { rel, size, mtime -> swaps[rel]?.let { it.copySize == size && it.copyMtime == mtime } ?: false },
-                        scanned = { f -> scan(f.path) },
-                    ).run()
-                    SettingsStore.update { it.copy(photos = it.photos.copy(heldDeletes = dels!!.held)) }
+                smb.connect()
+                recallSwaps(root, smb, ledger, System.currentTimeMillis()).let { if (it > 0) logger.add(LogType.INFO, "Recognised ${plural(it, "shrunk video")} from before") }
+                val takeOver = inputData.getBoolean("takeOver", false)
+                if (takeOver) putMarker(smb, markerJson(ps), System.currentTimeMillis(), takeOver = true)
+                val other = otherPhone(smb)
+                if (other != null) logger.problem(Err.OTHER_PHONE, "", "Set up by $other.")
+                else {
+                    // Moved files first, then deletes, so neither is mistaken for the other or copied again.
+                    SyncStatus.set(PHOTOS_ID, Progress("Checking for moved and deleted files…"))
+                    val follow = FollowMoves(root, smb, stateFile, ledger, all = ps.syncDeletes, log = logger::add, stopped = { isStopped })
+                    val moves = follow.run()
+                    if (ps.syncDeletes) {
+                        val known = ledger.all()
+                        dels = DeleteSync(
+                            root, smb, stateFile, deletedTrash(), logger::add,
+                            { isStopped }, keepMs = ps.deletedKeepDays * 86_400_000L,
+                            allowMany = inputData.getBoolean("allowDeletes", false),
+                            swapped = { rel, size, mtime -> known[rel]?.let { it.copySize == size && it.copyMtime == mtime } ?: false },
+                            scanned = { f -> scan(f.path) }, unsure = moves.unsure, moves = follow,
+                        ).run()
+                    }
+                    val old = moves.old + (dels?.moved ?: emptySet())
+                    if (old.isNotEmpty()) putSwapList(smb, ledger, old, System.currentTimeMillis())
                 }
+                // Now and then compare every file with the PC again, so files removed there are copied back.
+                val now = System.currentTimeMillis()
+                // (Not with two-way deletes: there a file missing on the PC means "deleted", not "copy it back".)
+                if (!ps.syncDeletes && ps.recheckDays > 0 && now - ps.lastRecheck >= ps.recheckDays * 86_400_000L) {
+                    if (ps.lastRecheck > 0) logger.add(LogType.INFO, "Rechecking every file with the PC (every ${ps.recheckDays} days)")
+                    PairStore.resetState(PHOTOS_ID)
+                    SettingsStore.update { it.copy(photos = it.photos.copy(lastRecheck = now)) }
+                }
+                val swaps = ledger.all()
                 val backup = PhotoBackup(java.io.File(ps.phoneFolder), smb, PairStore.stateFile(PHOTOS_ID), logger::add, { p ->
                     SyncStatus.set(PHOTOS_ID, p)
                     val now = System.currentTimeMillis()
@@ -401,12 +451,13 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                 }
                 // Free up space: swap old videos for the PC's small copies (only after the user confirmed it).
                 val cur = SettingsStore.settings.value.photos
-                if (cur.freeSpace && cur.shrinkVideos) {
+                if (cur.freeSpace && cur.shrinkVideos && other == null) {
                     val swapStart = System.currentTimeMillis()
                     val swapper = VideoSwap(
                         java.io.File(cur.phoneFolder), smb, ledger, swapTrash(), logger::add,
                         { p -> SyncStatus.set(PHOTOS_ID, p) }, { isStopped }, minAgeDays = cur.swapAfterDays,
                         scanned = { f -> scan(f.path) },
+                        makeSpace = { if (cur.trashHours == 0) swapTrash().empty(System.currentTimeMillis(), 0) },
                     )
                     fun stillBig() = shrinkLeft(
                         java.io.File(cur.phoneFolder), PairStore.stateFile(PHOTOS_ID), swapper.manifest(), cur.swapAfterDays, System.currentTimeMillis(),
@@ -445,12 +496,13 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                     // Tell the PC which copies are on the phone now, so it can delete them.
                     if (swap!!.swapped > 0) {
                         SettingsStore.update { it.copy(photos = it.photos.copy(lastSwapRun = swapStart)) }
-                        val list = ledger.forPc().toByteArray()
-                        smb.upload("$APP_DIR/swapped.tsv", list.inputStream(), System.currentTimeMillis(), {}, { false })
                     }
                 }
+                // Which copies are on the phone now: the PC deletes those and never remakes them.
+                if (other == null && ledger.exists) putSwapList(smb, ledger, emptySet(), System.currentTimeMillis())
                 backup
             }
+            learnPcName()
             // Replaced originals leave the trash after the chosen time.
             val freedTrash = swapTrash().empty(System.currentTimeMillis(), SettingsStore.settings.value.photos.trashHours * 3_600_000L)
             if (freedTrash > 0) logger.add(LogType.INFO, "Emptied ${fmtBytes(freedTrash)} from the app's trash")
@@ -481,7 +533,7 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
 
     private fun askPcToShrink(settings: AppSettings, ps: PhotoSettings, logger: RunLog) {
         try {
-            Smb(settings.pc.asPair()).use { root ->
+            Smb(ps.shareTop(settings.pc)).use { root ->
                 root.connect()
                 requestShrink(root, ps.pcFolder, System.currentTimeMillis())
             }
@@ -565,6 +617,11 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             if (pair.host.isBlank() || pair.share.isBlank()) throw SyncAbort("Pair is not fully set up")
             if (!android.os.Environment.isExternalStorageManager())
                 throw SyncAbort("\"All files access\" permission is not granted")
+            // Never sync over the photo backup's originals, whichever shared folder leads to them.
+            if (cleanPath(pair.remotePath).isNotEmpty()) Smb(pair.copy(remotePath = "")).use { top ->
+                top.connect()
+                if (insidePhotoBackup(top, pair.remotePath)) throw SyncAbort(OVERLAP)
+            }
             val r = engine.run()
             ok = r.errors.isEmpty()
             msg = r.summary()

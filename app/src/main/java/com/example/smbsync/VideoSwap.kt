@@ -116,6 +116,9 @@ fun sha256(f: File): String {
  * the original's size, when. Kept outside the backup memory so a recheck never forgets them.
  */
 class SwapLedger(private val file: File) {
+    /** False until something was swapped or recalled: a fresh install. */
+    val exists: Boolean get() = file.exists()
+
     class Swap(val rel: String, val copySize: Long, val copyMtime: Long, val origSize: Long, val at: Long)
 
     fun all(): Map<String, Swap> {
@@ -130,12 +133,20 @@ class SwapLedger(private val file: File) {
 
     fun add(s: Swap) = file.appendText("${s.rel}\t${s.copySize}\t${s.copyMtime}\t${s.origSize}\t${s.at}\n")
 
+    /** The video now has another name or album. */
+    fun rename(from: String, to: String, mtime: Long) {
+        val m = all().toMutableMap()
+        val s = m.remove(from) ?: return
+        m[to] = Swap(to, s.copySize, mtime, s.origSize, s.at)
+        val tmp = File(file.path + ".tmp")
+        tmp.writeText("")
+        SwapLedger(tmp).let { t -> m.values.forEach(t::add) }
+        if (!tmp.renameTo(file)) { file.delete(); tmp.renameTo(file) }
+    }
+
     /** True when the phone file at [rel] is the small copy this phone put there (so it is already backed up). */
     fun isSwappedCopy(rel: String, size: Long, mtime: Long): Boolean =
         all()[rel]?.let { it.copySize == size && it.copyMtime == mtime } ?: false
-
-    /** The list the PC reads to delete copies it no longer needs: one "rel<TAB>copy size" line each. */
-    fun forPc(): String = all().values.joinToString("") { "${it.rel}\t${it.copySize}\n" }
 }
 
 /**
@@ -243,6 +254,9 @@ class VideoSwap(
     /** Only videos older than this many days (by file date). */
     private val minAgeDays: Int = 30,
     private val scanned: (File) -> Unit = {},
+    private val freeSpace: () -> Long = { root.usableSpace },
+    /** Frees space if it can (empties the app's trash when it isn't kept). */
+    private val makeSpace: () -> Unit = {},
 ) {
     fun manifest(): Map<String, ShrunkEntry> {
         if (!pc.isConnected) pc.connect()
@@ -292,6 +306,14 @@ class VideoSwap(
                 -1L
             }
             if (onPc != it.size) return@forEachIndexed skip(it.rel, "the original is no longer on the PC")
+            // Room for the small copy and for the original's copy in the trash.
+            val need = it.size + it.copySize + 50L * 1024 * 1024
+            if (freeSpace() < need) makeSpace()
+            if (freeSpace() < need) {
+                skipped += "${it.rel}: no space"
+                log(LogType.ERROR, errLine(Err.PHONE_FULL, it.rel, "Needs ${fmtBytes(need)} free, ${fmtBytes(freeSpace())} available"), 0)
+                return@forEachIndexed
+            }
             // 3. Fetch the small copy next to the original and check it.
             val tmp = File(original.parentFile, ".${original.name}.smbsync-new")
             try {
@@ -362,7 +384,7 @@ class VideoSwap(
             progress(Progress("Checking video info  ${s.rel}", index = i + 1, count = todo.size))
             if (!pc.isConnected) pc.connect()
             val changed = try {
-                pc.open(s.rel).use { b -> if (b.size == s.origSize) VideoInfo.of(b)?.putInto(f) ?: false else false }
+                pc.open(s.rel).use { b -> if (b.size == s.origSize || s.origSize == 0L) VideoInfo.of(b)?.putInto(f) ?: false else false }
             } catch (e: Exception) {
                 f.setLastModified(s.copyMtime)
                 if (!pc.isConnected) throw SyncAbort("PC not reachable")

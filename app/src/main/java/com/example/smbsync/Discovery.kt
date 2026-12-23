@@ -50,6 +50,8 @@ object Discovery {
     }
 
     /** Asks the machine for its Windows computer name (NetBIOS node status). Null if it doesn't answer. */
+    fun nameOf(host: String): String? = netbiosName(host)
+
     private fun netbiosName(ip: String): String? = try {
         DatagramSocket().use { s ->
             s.soTimeout = 700

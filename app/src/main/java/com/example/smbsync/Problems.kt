@@ -28,6 +28,12 @@ enum class Err(val code: String, val title: String, val hint: String) {
     HELD("DEL-01", "Deletions need confirmation", "Many files are gone from one side."),
     PERMISSION("APP-01", "Storage permission needed", "Allow \"All files access\" for this app."),
     SAFETY("SYNC-01", "Stopped for safety", "One side looks empty. Nothing was deleted."),
+    OVERLAP("SYNC-02", "Folder used by photo backup", "Choose another PC folder for this pair."),
+    OTHER_PHONE("SYNC-03", "Another phone uses this folder", "New photos are still copied. Shrinking and deletions are paused."),
+    PC_MOVED("PC-07", "PC has a new address", "Update it to continue."),
+    PHONE_FULL("FILE-08", "Not enough space on phone", "Original kept on phone."),
+    MOVE("FILE-09", "Could not move file on PC", "Retries on the next run."),
+    MAYBE_MOVED("FILE-10", "Video may have been moved", "The original on the PC is kept."),
     RUN("RUN-01", "Could not finish", "Retries on the next run."),
     ;
 
@@ -92,6 +98,7 @@ fun runErr(e: Throwable): Err? {
         msg.startsWith("PC not reachable") || msg.startsWith("Connection to the PC was lost") -> Err.PC_UNREACHABLE
         "permission" in msg -> Err.PERMISSION
         msg.startsWith("Safety stop") -> Err.SAFETY
+        msg == OVERLAP -> Err.OVERLAP
         msg.startsWith("Folder not found on the PC") -> Err.SHARE
         else -> Err.RUN
     }

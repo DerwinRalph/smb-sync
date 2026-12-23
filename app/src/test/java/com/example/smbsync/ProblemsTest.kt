@@ -144,7 +144,7 @@ class ProblemsTest {
     @Test
     fun exclusionSummaries() {
         val p = SyncPair(excludes = listOf("/A", "/B", "/C", "*.tmp"), excludeSides = mapOf("/A" to "phone", "/B" to "pc"))
-        assertEquals("1 phone folder, 1 PC folder, 1 folder, 1 name", exclusionSummary(p))
+        assertEquals("2 phone folders, 1 PC folder, 1 name", exclusionSummary(p))
         assertEquals("None", exclusionSummary(SyncPair()))
     }
 }

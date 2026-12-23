@@ -264,7 +264,7 @@ class VideoSwapTest {
     @Test
     fun ledgerListForPc() {
         ledger.add(SwapLedger.Swap("Camera/a.mp4", 10, 5, 100, 1))
-        assertEquals("Camera/a.mp4\t10\n", ledger.forPc())
+        assertEquals(10L, ledger.all()["Camera/a.mp4"]!!.copySize)
         assertFalse(ledger.isSwappedCopy("Camera/a.mp4", 100, 5))
     }
 }

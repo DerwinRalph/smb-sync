@@ -6,7 +6,7 @@ import java.io.File
 const val PC_TRASH = "$APP_DIR/deleted"
 const val PC_TRASH_LIST = "$APP_DIR/deleted.tsv"
 
-class DeleteResult(val onPc: Int, val onPhone: Int, val held: Int, val errors: List<String>) {
+class DeleteResult(val onPc: Int, val onPhone: Int, val held: Int, val errors: List<String>, val moved: Set<String> = emptySet()) {
     fun summary(): String {
         val parts = ArrayList<String>()
         if (onPc > 0) parts += "$onPc deleted on PC"
@@ -35,21 +35,11 @@ class DeleteSync(
     /** True for a phone file that is a small copy this phone swapped in for the backed-up original. */
     private val swapped: (rel: String, size: Long, mtime: Long) -> Boolean = { _, _, _ -> false },
     private val scanned: (File) -> Unit = {},
+    /** Files that may have been moved rather than deleted: left alone. */
+    private val unsure: Set<String> = emptySet(),
+    /** Looks for files that were moved on the PC, so the phone follows instead of deleting. */
+    private val moves: FollowMoves? = null,
 ) {
-    private class Entry(val rel: String, val size: Long, val mtime: Long, val target: String)
-
-    private fun load(): LinkedHashMap<String, Entry> {
-        val m = LinkedHashMap<String, Entry>()
-        if (!stateFile.exists()) return m
-        stateFile.forEachLine { line ->
-            val p = line.split('\t')
-            val size = p.getOrNull(1)?.toLongOrNull()
-            val mtime = p.getOrNull(2)?.toLongOrNull()
-            if (p.size >= 3 && size != null && mtime != null) m[p[0]] = Entry(p[0], size, mtime, p.getOrNull(3)?.ifEmpty { null } ?: p[0])
-        }
-        return m
-    }
-
     /** PC listings by folder: name (lower case) → size. null = couldn't tell; empty = the folder is gone. */
     private val dirs = HashMap<String, Map<String, Meta>?>()
 
@@ -65,7 +55,7 @@ class DeleteSync(
     }
 
     fun run(): DeleteResult {
-        val entries = load()
+        val entries = loadBackedUp(stateFile)
         val errors = ArrayList<String>()
         emptyPcTrash()
         if (entries.isEmpty()) return DeleteResult(0, 0, 0, errors)
@@ -75,10 +65,11 @@ class DeleteSync(
         if (!pc.baseExists() || pcDir("") == null) return DeleteResult(0, 0, 0, errors)
 
         val forget = HashSet<String>()
-        val delPc = ArrayList<Entry>()
-        val delPhone = ArrayList<Entry>()
+        val delPc = ArrayList<BackedUp>()
+        val delPhone = ArrayList<BackedUp>()
         for (e in entries.values) {
             if (stopped()) throw SyncAbort("Stopped")
+            if (e.rel in unsure) continue
             val phoneFile = File(root, e.rel)
             val onPhone = phoneFile.isFile
             val listing = pcDir(e.target.substringBeforeLast('/', "")) ?: continue
@@ -95,11 +86,17 @@ class DeleteSync(
             }
         }
 
+        val moved = if (delPhone.isEmpty() || moves == null) emptySet() else moves.followPc(delPhone, entries, scanned)
+        if (moved.isNotEmpty()) {
+            delPhone.removeAll { it.rel in moved }
+            saveBackedUp(stateFile, entries.values)
+        }
+
         val count = delPc.size + delPhone.size
         if (count >= 20 && count * 2 > entries.size && !allowMany) {
             log(LogType.ERROR, errLine(Err.HELD, "", "${plural(count, "file")} waiting. Tap to review."), 0)
             rewrite(entries, forget)
-            return DeleteResult(0, 0, count, errors)
+            return DeleteResult(0, 0, count, errors, moved)
         }
 
         var onPc = 0
@@ -139,14 +136,12 @@ class DeleteSync(
         }
         rewrite(entries, forget)
         if (stopped()) throw SyncAbort("Stopped")
-        return DeleteResult(onPc, onPhone, 0, errors)
+        return DeleteResult(onPc, onPhone, 0, errors, moved)
     }
 
-    private fun rewrite(entries: Map<String, Entry>, forget: Set<String>) {
+    private fun rewrite(entries: Map<String, BackedUp>, forget: Set<String>) {
         if (forget.isEmpty()) return
-        val tmp = File(stateFile.path + ".tmp")
-        tmp.writeText(entries.values.filter { it.rel !in forget }.joinToString("") { "${it.rel}\t${it.size}\t${it.mtime}\t${it.target}\n" })
-        if (!tmp.renameTo(stateFile)) { stateFile.delete(); tmp.renameTo(stateFile) }
+        saveBackedUp(stateFile, entries.values.filter { it.rel !in forget })
     }
 
     private fun freeTrashName(target: String): String {

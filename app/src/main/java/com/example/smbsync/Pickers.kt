@@ -123,30 +123,34 @@ fun FolderPicker(
     )
 }
 
-/** Lists the shared folders on [p]'s PC; tapping one picks it. */
+/** Lists the shared folders on [p]'s PC; tapping one picks it. Some servers don't list them, so a name can be typed. */
 @Composable
-fun SharePicker(p: SyncPair, onPick: (String) -> Unit, onDismiss: () -> Unit) = FolderPicker(
-    "Shared folders on the PC",
-    "",
-    { _ ->
-        if (p.host.isBlank()) throw IllegalStateException("Enter the PC address first .")
-        Smb(p).use { smb ->
-            try {
-                smb.login()
-                smb.listShares().sortedBy { it.lowercase() }.ifEmpty {
-                    throw IllegalStateException("This PC has no shared folders. On the PC: right-click a folder → Properties → Sharing → Share.")
+fun SharePicker(p: SyncPair, onPick: (String) -> Unit, onDismiss: () -> Unit) {
+    var type by remember { mutableStateOf(false) }
+    if (type) return TextDialog(
+        "Shared folder", "Name", "", "Photos",
+        valid = { t -> cleanShare(t).let { it.isNotEmpty() && '\\' !in it && '/' !in it } }, onDismiss = onDismiss,
+    ) { onPick(cleanShare(it)) }
+    FolderPicker(
+        "Shared folders", "",
+        { _ ->
+            if (p.host.isBlank()) throw IllegalStateException("Enter the PC address first.")
+            Smb(p).use { smb ->
+                try {
+                    smb.login()
+                } catch (e: Exception) {
+                    throw IllegalStateException(friendlyError(e))
                 }
-            } catch (e: IllegalStateException) {
-                throw e
-            } catch (e: Exception) {
-                throw IllegalStateException(friendlyError(e))
+                val shares = try { smb.listShares() } catch (_: Exception) { throw IllegalStateException("This PC doesn't list its shared folders. Type the name instead.") }
+                shares.sortedBy { it.lowercase() }.ifEmpty {
+                    throw IllegalStateException("This PC has no shared folders. On the PC: right-click a folder, Properties, Sharing, Share.")
+                }
             }
-        }
-    },
-    { share -> if (share.isNotEmpty()) onPick(share) else onDismiss() },
-    onDismiss,
-    pickOnTap = true,
-)
+        },
+        { share -> if (share.isNotEmpty()) onPick(share) else onDismiss() }, onDismiss, pickOnTap = true,
+        other = "Type a name" to { type = true },
+    )
+}
 
 /** Scans the network for computers with file sharing on and lets the user tap one. */
 @Composable
@@ -203,8 +207,7 @@ fun testConnection(p: SyncPair): Pair<Boolean, String> = try {
         if (cleanShare(p.share).isEmpty()) {
             smb.login()
             val n = try { smb.listShares().size } catch (_: Exception) { -1 }
-            true to (if (n >= 0) "Signed in, ${plural(n, "shared folder")} found." else "Signed in.") +
-                " Choose a shared folder next."
+            true to (if (n >= 0) "Signed in, ${plural(n, "shared folder")} found." else "Signed in.")
         } else if (run { smb.connect(); smb.baseExists() }) true to "Connected"
         else true to "Connected. The folder will be created."
     }
@@ -236,24 +239,23 @@ fun phoneFolders(root: File, rel: String, hidden: Boolean = false): List<String>
     (File(root, rel).listFiles() ?: throw IllegalStateException("Can't read this folder. Allow \"All files access\" first."))
         .filter { it.isDirectory && (hidden || !it.name.startsWith(".")) }.map { it.name }.sortedBy { it.lowercase() }
 
-/** Address, sign-in and shared folder of a PC, as rows. Used for the saved PC and for a folder pair's own PC. */
+/** Address and sign-in of a PC, as rows. Used for the saved PC and for a folder pair's own PC. */
 @Composable
 fun PcRows(p: SyncPair, onChange: (SyncPair) -> Unit) {
     val scope = rememberCoroutineScope()
     var edit by remember { mutableStateOf("") }
     var testing by remember { mutableStateOf(false) }
-    var result by remember(p.host, p.share, p.username, p.password) { mutableStateOf<Pair<Boolean, String>?>(null) }
+    var result by remember(p.host, p.username, p.password) { mutableStateOf<Pair<Boolean, String>?>(null) }
     Group {
         SettingRow("PC address", p.host.ifBlank { "Not set" }, icon = Ic.pc) { edit = "host" }
         SettingRow("Sign-in", p.username.ifBlank { "Guest" }) { edit = "login" }
-        SettingRow("Shared folder", cleanShare(p.share).ifEmpty { "Not chosen" }, enabled = p.host.isNotBlank()) { edit = "share" }
         SettingRow(
             "Test connection", if (testing) "Connecting…" else result?.second, enabled = p.host.isNotBlank() && !testing,
             danger = result?.first == false, arrow = false,
         ) {
             testing = true
             scope.launch {
-                result = withContext(Dispatchers.IO) { testConnection(p) }
+                result = withContext(Dispatchers.IO) { testConnection(p.copy(share = "")) }
                 testing = false
             }
         }
@@ -264,6 +266,39 @@ fun PcRows(p: SyncPair, onChange: (SyncPair) -> Unit) {
         ) { onChange(p.copy(host = it)); edit = "" }
         "find" -> HostPicker({ onChange(p.copy(host = it)); edit = "" }, { edit = "host" })
         "login" -> SignInDialog(p.username, p.password, { edit = "" }) { u, pw -> onChange(p.copy(username = u, password = pw)); edit = "" }
-        "share" -> SharePicker(p, { onChange(p.copy(share = it)); edit = "" }, { edit = "" })
     }
+}
+
+/**
+ * Picks a folder on [p]'s PC: first one of its shared folders, then a folder inside it. Starts inside the current
+ * shared folder if there is one. Gives the shared folder and the path in it.
+ */
+@Composable
+fun PcFolderPicker(p: SyncPair, onPick: (share: String, path: String) -> Unit, onDismiss: () -> Unit) {
+    var share by remember { mutableStateOf(cleanShare(p.share)) }
+    if (share.isEmpty()) SharePicker(p.copy(share = ""), { share = it }, onDismiss)
+    else {
+        val at = p.copy(share = share, remotePath = "")
+        FolderPicker(
+            "Folder in $share", if (share.equals(cleanShare(p.share), true)) cleanPath(p.remotePath) else "", { rel -> pcFolders(at, rel) },
+            { rel -> onPick(share, rel) }, onDismiss, create = { rel -> makePcFolder(at, rel) },
+            other = "Other shared folder" to { share = "" },
+        )
+    }
+}
+
+/** When something runs by itself. [types] are the choices offered; the rest of [p] is left as it is. */
+@Composable
+fun ScheduleDialog(title: String, p: SyncPair, types: List<SchedType>, onDismiss: () -> Unit, onDone: (SyncPair) -> Unit) {
+    var edit by remember { mutableStateOf(p) }
+    AlertDialog(
+        onDismissRequest = onDismiss, title = { Text(title) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) { ScheduleEditor(edit, types) { edit = it } }
+        },
+        confirmButton = {
+            TextButton(enabled = edit.schedType != SchedType.DAILY || edit.days and ALL_DAYS != 0, onClick = { onDone(edit) }) { Text("OK") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }

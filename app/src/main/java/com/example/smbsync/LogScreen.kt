@@ -109,6 +109,10 @@ fun logGroups(run: LogRun): List<LogGroup> {
         "Deletions", plural(del.size, "file"),
         bad(delete) + del.map { LogLine(fileName(it.text), if (it.type == LogType.DEL_PHONE) "From phone" else "From PC") },
     )
+    val moved = run.of(LogType.MOVED)
+    if (moved.isNotEmpty()) out += LogGroup("Moved", plural(moved.size, "file"), moved.map { e ->
+        LogLine(fileName(e.text.substringAfter(SEP)), "To " + e.text.substringAfter(SEP).substringBeforeLast('/', "top folder"))
+    })
     val skip = run.of(LogType.SKIPPED)
     if (skip.isNotEmpty()) out += LogGroup("Skipped", plural(skip.size, "file"), skip.map { LogLine(fileName(it.text.substringBefore(SEP)), it.text.substringAfter(SEP, "")) })
     return out

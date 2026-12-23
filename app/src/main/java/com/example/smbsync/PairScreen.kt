@@ -35,17 +35,13 @@ fun PairScreen(id: String?, onDone: () -> Unit) {
     val h24 = android.text.format.DateFormat.is24HourFormat(ctx)
     val existing = remember { id?.let { PairStore.get(it) } }
     val saved = SettingsStore.settings.collectAsState().value.pc
-    val initial = remember {
-        existing ?: SyncPair(host = saved.host, share = saved.share, username = saved.username, password = saved.password).let { new ->
-            // No saved PC: start from the previous pair's PC so it doesn't have to be typed again.
-            val last = PairStore.pairs.value.lastOrNull()
-            if (saved.isSet || last == null) new else new.copy(host = last.host, share = last.share, username = last.username, password = last.password)
-        }
-    }
+    // A new pair uses the saved PC; its shared folder is chosen here, nothing is picked in advance.
+    val initial = remember { existing ?: SyncPair(host = saved.host, username = saved.username, password = saved.password) }
     var p by remember { mutableStateOf(initial) }
     var page by remember { mutableStateOf(PairPage.MAIN) }
     var ask by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
+    val photos = SettingsStore.settings.collectAsState().value.photos
     var wasReset by remember { mutableStateOf(false) }
     val storageRoot = remember { Environment.getExternalStorageDirectory() }
 
@@ -58,10 +54,13 @@ fun PairScreen(id: String?, onDone: () -> Unit) {
         error = when {
             !clean.localPath.startsWith("/") -> "Choose a phone folder"
             clean.host.isEmpty() || clean.share.isEmpty() -> "Choose a PC folder"
-            clean.schedType == SchedType.DAILY && clean.days and ALL_DAYS == 0 -> "Pick at least one day in Automatic sync"
+            photos.configured && clean.host.equals(saved.host, true) && sameOrInside(clean.share, clean.remotePath, photos.pcShare, photos.pcFolder) ->
+                "Photo backup uses this PC folder. Choose another one, so its originals can't be overwritten."
             else -> null
         }
         if (error != null) return
+        // The first PC anyone enters becomes the saved one.
+        if (!saved.isSet && !clean.ownPc) SettingsStore.update { it.copy(pc = SavedPc(clean.host, clean.username, clean.password)) }
         PairStore.upsert(clean)
         Scheduler.apply(ctx, clean)
         onDone()
@@ -70,71 +69,19 @@ fun PairScreen(id: String?, onDone: () -> Unit) {
     BackHandler { back() }
 
     if (ask == "discard") ConfirmDialog("Discard changes?", "Your changes to this folder pair aren't saved.", "Discard", "Keep editing", { ask = "" }) { onDone() }
-    when (page) {
-        PairPage.EXCLUSIONS -> return ExclusionsPage(p, ::back) { p = it }
-        PairPage.PC -> return Page("PC", ::back) {
-            PcRows(p) { n -> p = if (n.host != p.host || n.share != p.share) n.copy(remotePath = "") else n }
-            if (saved.isSet && (saved.host != p.host || saved.username != p.username || saved.password != p.password)) Group {
-                SettingRow("Use the saved PC", saved.host, arrow = false) {
-                    p = p.copy(host = saved.host, share = saved.share, username = saved.username, password = saved.password, remotePath = "")
+    PageSwitch(page, forward = page != PairPage.MAIN) { at ->
+        when (at) {
+            PairPage.EXCLUSIONS -> ExclusionsPage(p, ::back) { p = it }
+            PairPage.PC -> Page("PC", ::back) {
+                if (saved.isSet) Group {
+                    SwitchRow("Use the saved PC", saved.name.ifEmpty { saved.host }, checked = !p.ownPc) { on ->
+                        p = if (on) p.copy(ownPc = false, host = saved.host, username = saved.username, password = saved.password, share = if (p.host == saved.host) p.share else "", remotePath = if (p.host == saved.host) p.remotePath else "")
+                        else p.copy(ownPc = true)
+                    }
                 }
+                if (p.ownPc || !saved.isSet) PcRows(p) { n -> p = if (n.host != p.host) n.copy(share = "", remotePath = "") else n }
             }
-        }
-        PairPage.MAIN -> {}
-    }
-
-    val cs = MaterialTheme.colorScheme
-    Page(if (existing == null) "New folder pair" else p.name.ifBlank { "Folder pair" }, ::back, actions = { TextButton(onClick = ::save) { Text("Save") } }) {
-        error?.let { Text(it, Modifier.padding(horizontal = 4.dp), color = cs.error, style = MaterialTheme.typography.bodyMedium) }
-        Group {
-            SettingRow("Phone", if (p.localPath.isBlank()) "Choose a folder" else phoneLabel(p.localPath), icon = Ic.phone) { ask = "phone" }
-            SettingRow(
-                p.mode.label, icon = modeIcon(p.mode), iconTint = cs.onSurface,
-                trailing = { Text("Change", style = MaterialTheme.typography.labelLarge, color = cs.primary) },
-            ) { ask = "mode" }
-            SettingRow("PC", if (p.host.isBlank() || p.share.isBlank()) "Choose a folder" else p.remoteDisplay, icon = Ic.pc, iconTint = cs.tertiary) {
-                when {
-                    p.host.isBlank() -> page = PairPage.PC
-                    cleanShare(p.share).isEmpty() -> ask = "share"
-                    else -> ask = "pc"
-                }
-            }
-        }
-        Header("Sync")
-        Group {
-            SwitchRow(
-                "Sync deletions",
-                when (p.mode) {
-                    SyncMode.TWO_WAY -> "Delete on one side, deleted on the other"
-                    SyncMode.TO_PC -> "Delete on the phone, deleted on the PC"
-                    SyncMode.TO_PHONE -> "Delete on the PC, deleted on the phone"
-                },
-                p.syncDeletions,
-            ) { p = p.copy(syncDeletions = it) }
-            if (p.mode == SyncMode.TWO_WAY) ChoiceRow("Changed on both sides", p.conflict.label, ConflictPolicy.entries.map { it.label }) {
-                p = p.copy(conflict = ConflictPolicy.entries[it])
-            }
-        }
-        Header("Schedule")
-        Group {
-            SettingRow("Automatic sync", if (p.schedType == SchedType.MANUAL) "Off" else p.scheduleText(h24)) { ask = "schedule" }
-            SwitchRow("Only on Wi-Fi", checked = p.wifiOnly) { p = p.copy(wifiOnly = it) }
-            SwitchRow("Only while charging", checked = p.chargingOnly) { p = p.copy(chargingOnly = it) }
-        }
-        Header("Files")
-        Group {
-            SettingRow("Exclusions", exclusionSummary(p)) { page = PairPage.EXCLUSIONS }
-            SwitchRow("Include subfolders", checked = p.subfolders) { p = p.copy(subfolders = it) }
-            SwitchRow("Skip hidden files", checked = p.skipHidden) { p = p.copy(skipHidden = it) }
-        }
-        Header("More")
-        Group {
-            SettingRow("PC and sign-in", if (p.host.isBlank()) "Not set" else p.host) { page = PairPage.PC }
-            SettingRow("Name", p.name.ifBlank { "Same as the phone folder" }) { ask = "name" }
-            if (existing != null) {
-                SettingRow("Reset sync memory", if (wasReset) "Done. The next sync compares every file" else "The next sync compares every file again", arrow = false) { ask = "reset" }
-                SettingRow("Remove folder pair", "No files are deleted", danger = true, arrow = false) { ask = "remove" }
-            }
+            PairPage.MAIN -> PairMain(existing, p, error, wasReset, h24, ::back, ::save, { page = it }, { ask = it }) { p = it }
         }
     }
 
@@ -157,18 +104,8 @@ fun PairScreen(id: String?, onDone: () -> Unit) {
         "path" -> TextDialog("Phone folder", "Path", p.localPath.ifBlank { storageRoot.path + "/" }, valid = { it.trim().startsWith("/") }, onDismiss = close) {
             p = p.copy(localPath = it.trimEnd('/')); close()
         }
-        "pc" -> FolderPicker(
-            "Folder in ${cleanShare(p.share)}", cleanPath(p.remotePath), { rel -> pcFolders(p.copy(remotePath = ""), rel) },
-            { rel -> p = p.copy(remotePath = rel); close() }, close,
-            create = { rel -> makePcFolder(p.copy(remotePath = ""), rel) },
-            other = "Other shared folder" to { ask = "share" },
-        )
-        "share" -> SharePicker(p, { p = p.copy(share = it, remotePath = ""); ask = "pc" }, close)
-        "schedule" -> AlertDialog(
-            onDismissRequest = close, title = { Text("Automatic sync") },
-            text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) { ScheduleEditor(p) { p = it } } },
-            confirmButton = { TextButton(onClick = close) { Text("Done") } },
-        )
+        "pc" -> PcFolderPicker(p, { share, path -> p = p.copy(share = share, remotePath = path); close() }, close)
+        "schedule" -> ScheduleDialog("Automatic sync", p, listOf(SchedType.MANUAL, SchedType.INTERVAL, SchedType.DAILY), close) { p = it; close() }
         "name" -> TextDialog("Name", "Name", p.name, "Camera photos", onDismiss = close) { p = p.copy(name = it); close() }
         "reset" -> ConfirmDialog(
             "Reset sync memory?", "The next sync compares every file as if it were the first. Files deleted on one side since the last sync come back.", "Reset", onNo = close,
@@ -177,6 +114,63 @@ fun PairScreen(id: String?, onDone: () -> Unit) {
             Scheduler.remove(ctx, existing!!.id)
             PairStore.delete(existing.id)
             onDone()
+        }
+    }
+}
+
+@Composable
+private fun PairMain(
+    existing: SyncPair?, p: SyncPair, error: String?, wasReset: Boolean, h24: Boolean, onBack: () -> Unit, onSave: () -> Unit,
+    onPage: (PairPage) -> Unit, onAsk: (String) -> Unit, onChange: (SyncPair) -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    Page(if (existing == null) "New folder pair" else p.name.ifBlank { "Folder pair" }, onBack, actions = { TextButton(onClick = onSave) { Text("Save") } }) {
+        error?.let { Text(it, Modifier.padding(horizontal = 4.dp), color = cs.error, style = MaterialTheme.typography.bodyMedium) }
+        Group {
+            SettingRow("Phone", if (p.localPath.isBlank()) "Choose a folder" else phoneLabel(p.localPath), icon = Ic.phone) { onAsk("phone") }
+            SettingRow(
+                p.mode.label, icon = modeIcon(p.mode), iconTint = cs.onSurface,
+                trailing = { Text("Change", style = MaterialTheme.typography.labelLarge, color = cs.primary) },
+            ) { onAsk("mode") }
+            SettingRow("PC", if (p.host.isBlank() || p.share.isBlank()) "Choose a folder" else p.remoteDisplay, icon = Ic.pc, iconTint = cs.tertiary) {
+                if (p.host.isBlank()) onPage(PairPage.PC) else onAsk("pc")
+            }
+        }
+        Header("Sync")
+        Group {
+            SwitchRow(
+                "Sync deletions",
+                when (p.mode) {
+                    SyncMode.TWO_WAY -> "Delete on one side, deleted on the other"
+                    SyncMode.TO_PC -> "Delete on the phone, deleted on the PC"
+                    SyncMode.TO_PHONE -> "Delete on the PC, deleted on the phone"
+                },
+                p.syncDeletions,
+            ) { onChange(p.copy(syncDeletions = it)) }
+            if (p.mode == SyncMode.TWO_WAY) ChoiceRow("Changed on both sides", p.conflict.label, ConflictPolicy.entries.map { it.label }) {
+                onChange(p.copy(conflict = ConflictPolicy.entries[it]))
+            }
+        }
+        Header("Schedule")
+        Group {
+            SettingRow("Automatic sync", if (p.schedType == SchedType.MANUAL) "Off" else p.scheduleText(h24)) { onAsk("schedule") }
+            SwitchRow("Only on Wi-Fi", checked = p.wifiOnly) { onChange(p.copy(wifiOnly = it)) }
+            SwitchRow("Only while charging", checked = p.chargingOnly) { onChange(p.copy(chargingOnly = it)) }
+        }
+        Header("Files")
+        Group {
+            SettingRow("Exclusions", exclusionSummary(p)) { onPage(PairPage.EXCLUSIONS) }
+            SwitchRow("Include subfolders", checked = p.subfolders) { onChange(p.copy(subfolders = it)) }
+            SwitchRow("Skip hidden files", checked = p.skipHidden) { onChange(p.copy(skipHidden = it)) }
+        }
+        Header("More")
+        Group {
+            SettingRow("PC", if (p.host.isBlank()) "Not set" else if (p.ownPc) p.host else "Saved PC") { onPage(PairPage.PC) }
+            SettingRow("Name", p.name.ifBlank { "Same as the phone folder" }) { onAsk("name") }
+            if (existing != null) {
+                SettingRow("Reset sync memory", if (wasReset) "Done. The next sync compares every file" else "The next sync compares every file again", arrow = false) { onAsk("reset") }
+                SettingRow("Remove folder pair", "No files are deleted", danger = true, arrow = false) { onAsk("remove") }
+            }
         }
     }
 }
@@ -191,7 +185,7 @@ fun exclusionSummary(p: SyncPair): String {
     val pc = dirs.count { p.excludeSides[it] == ON_PC }
     val other = dirs.size - phone - pc
     fun n(k: Int, word: String) = if (k == 0) null else plural(k, word)
-    return listOfNotNull(n(phone, "phone folder"), n(pc, "PC folder"), n(other, "folder"), n(names, "name")).joinToString(", ").ifEmpty { "None" }
+    return listOfNotNull(n(phone + other, "phone folder"), n(pc, "PC folder"), n(names, "name")).joinToString(", ").ifEmpty { "None" }
 }
 
 /** What this pair leaves out, grouped by the side each folder was picked on. Both sides skip all of it. */
@@ -248,13 +242,11 @@ private fun ExclusionsPage(p: SyncPair, onBack: () -> Unit, onChange: (SyncPair)
             ) { Text("Add exclusion") }
         },
     ) {
-        Text("Not copied or deleted on either side.", Modifier.padding(horizontal = 4.dp), style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
-        val byPhone = dirs.filter { side(it) == PHONE }
+        Text("Left as they are on both the phone and the PC.", Modifier.padding(horizontal = 4.dp), style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
         val byPc = dirs.filter { side(it) == ON_PC }
-        val both = dirs - byPhone.toSet() - byPc.toSet()
+        val byPhone = dirs - byPc.toSet() // also the few from before the side was saved that exist on both
         ExcludeGroup("Phone folders", byPhone, Ic.phone, cs.primary, ::phonePath, ::remove)
         ExcludeGroup("PC folders", byPc, Ic.pc, cs.tertiary, ::pcPath, ::remove)
-        ExcludeGroup("Phone and PC folders", both, Ic.folder, cs.onSurface, ::phonePath, ::remove)
         ExcludeGroup("Names", names, Ic.name, cs.onSurface, { "Any file or folder with this name" }, ::remove)
         if (p.excludes.isEmpty()) Text("Nothing is excluded.", Modifier.padding(horizontal = 4.dp, vertical = 12.dp), style = MaterialTheme.typography.bodyLarge)
     }
@@ -301,14 +293,15 @@ private fun ExcludeGroup(title: String, items: List<String>, icon: ImageVector, 
 
 /** Automatic sync: off, repeating at any interval, or at a set time on chosen weekdays. */
 @Composable
-private fun ScheduleEditor(p: SyncPair, onChange: (SyncPair) -> Unit) {
+fun ScheduleEditor(p: SyncPair, types: List<SchedType>, onChange: (SyncPair) -> Unit) {
     val ctx = LocalContext.current
     val h24 = android.text.format.DateFormat.is24HourFormat(ctx)
     val small = MaterialTheme.typography.bodySmall
     val dim = MaterialTheme.colorScheme.onSurfaceVariant
-    SchedType.entries.forEach { t -> RadioLine(t.label, selected = p.schedType == t) { onChange(p.copy(schedType = t)) } }
+    types.forEach { t -> RadioLine(t.label, selected = p.schedType == t) { onChange(p.copy(schedType = t)) } }
     when (p.schedType) {
-        SchedType.MANUAL -> Text("Runs only when you tap Sync now.", style = small, color = dim)
+        SchedType.MANUAL -> Text("Runs only when you start it.", style = small, color = dim)
+        SchedType.NEW_PHOTOS -> Text("About a minute after your last photo or video. The app doesn't keep running for this.", style = small, color = dim)
         SchedType.INTERVAL -> {
             val units = listOf("minutes" to 1L, "hours" to 60L, "days" to 1440L)
             var unit by remember { mutableStateOf(if (p.intervalMin % 1440 == 0L) 2 else if (p.intervalMin % 60 == 0L) 1 else 0) }

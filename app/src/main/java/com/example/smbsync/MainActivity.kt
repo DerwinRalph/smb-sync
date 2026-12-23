@@ -103,17 +103,26 @@ private fun App(hasStorage: Boolean, grantStorage: () -> Unit, hasLan: Boolean, 
     var page by rememberSaveable { mutableStateOf(Tab.PHOTOS.ordinal) }
     var screen by remember { mutableStateOf<Screen>(Screen.Home) }
     BackHandler(screen != Screen.Home) { screen = Screen.Home }
-    // Edit and log screens open full screen, like before; going back returns to the tab they came from.
-    when (val s = screen) {
-        is Screen.Edit -> return PairScreen(s.id) { screen = Screen.Home }
-        is Screen.Log -> return LogScreen(s.id) { screen = Screen.Home }
-        Screen.Home -> {}
+    // The tabs keep their scroll position while another page is open.
+    val keep = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
+    PageSwitch(screen, forward = screen != Screen.Home) { s ->
+        when (s) {
+            is Screen.Edit -> PairScreen(s.id) { screen = Screen.Home }
+            is Screen.Log -> LogScreen(s.id) { screen = Screen.Home }
+            Screen.Home -> keep.SaveableStateProvider("home") { Tabs(page, { page = it }, hasStorage, grantStorage, hasLan, grantLan) { screen = it } }
+        }
     }
+}
+
+@Composable
+private fun Tabs(
+    page: Int, onPage: (Int) -> Unit, hasStorage: Boolean, grantStorage: () -> Unit, hasLan: Boolean, grantLan: () -> Unit, open: (Screen) -> Unit,
+) {
     val pager = rememberPagerState(initialPage = page) { Tab.entries.size }
     val scope = rememberCoroutineScope()
     val problems by ProblemStore.all.collectAsState()
     fun count(l: List<Problem>?) = l?.count { !it.ignored } ?: 0
-    LaunchedEffect(pager.currentPage) { page = pager.currentPage }
+    LaunchedEffect(pager.currentPage) { onPage(pager.currentPage) }
     // Live readings from the PC only while the app is in front.
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     val resumed = lifecycle.currentStateFlow.collectAsState().value.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
@@ -147,10 +156,10 @@ private fun App(hasStorage: Boolean, grantStorage: () -> Unit, hasLan: Boolean, 
             when (Tab.entries[i]) {
                 Tab.PHOTOS -> PhotosScreen(
                     hasStorage, grantStorage, { scope.launch { pager.animateScrollToPage(Tab.SETTINGS.ordinal) } },
-                    { screen = Screen.Log(PHOTOS_ID) }, visible = resumed && pager.currentPage == Tab.PHOTOS.ordinal,
+                    { open(Screen.Log(PHOTOS_ID)) }, visible = resumed && pager.currentPage == Tab.PHOTOS.ordinal,
                 )
-                Tab.FOLDERS -> FoldersScreen(hasStorage, grantStorage, hasLan, grantLan, { screen = Screen.Edit(it) }, { screen = Screen.Log(it) })
-                Tab.SETTINGS -> SettingsScreen { screen = Screen.Log(null) }
+                Tab.FOLDERS -> FoldersScreen(hasStorage, grantStorage, hasLan, grantLan, { open(Screen.Edit(it)) }, { open(Screen.Log(it)) })
+                Tab.SETTINGS -> SettingsScreen()
             }
         }
     }

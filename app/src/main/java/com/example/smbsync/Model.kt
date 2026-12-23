@@ -33,6 +33,8 @@ enum class SchedType(val label: String) {
     MANUAL("Manual only"),
     INTERVAL("Repeat every…"),
     DAILY("At a set time"),
+    /** Photo backup only. */
+    NEW_PHOTOS("Soon after new photos"),
 }
 
 val DAY_LETTERS = listOf("M", "T", "W", "T", "F", "S", "S")
@@ -75,6 +77,8 @@ data class SyncPair(
     val share: String = "",
     val username: String = "",
     val password: String = "",
+    /** Uses its own PC and sign-in instead of the saved one ([PairStore.linkPc] keeps the others up to date). */
+    val ownPc: Boolean = false,
     /** Folder inside the share, '/' separated, no leading slash. Empty = share root. */
     val remotePath: String = "",
     /** Absolute path on the phone. */
@@ -109,6 +113,7 @@ data class SyncPair(
     fun scheduleText(h24: Boolean): String = when (schedType) {
             SchedType.MANUAL -> "Manual"
             SchedType.INTERVAL -> "Every ${fmtInterval(intervalMin)}"
+            SchedType.NEW_PHOTOS -> "Soon after new photos"
             SchedType.DAILY -> when (days and ALL_DAYS) {
                 ALL_DAYS -> "Daily"
                 0 -> "No days"
@@ -131,7 +136,7 @@ private inline fun <reified T : Enum<T>> enumOr(name: String, def: T): T =
 
 private fun SyncPair.toJson() = JSONObject().apply {
     put("id", id); put("name", name); put("host", host); put("share", share)
-    put("username", username); put("password", Crypto.enc(password))
+    put("username", username); put("password", Crypto.enc(password)); put("ownPc", ownPc)
     put("remotePath", remotePath); put("localPath", localPath)
     put("mode", mode.name); put("syncDeletions", syncDeletions); put("conflict", conflict.name)
     put("schedType", schedType.name); put("intervalMin", intervalMin); put("dailyAt", dailyAt); put("days", days)
@@ -141,10 +146,12 @@ private fun SyncPair.toJson() = JSONObject().apply {
     put("lastSync", lastSync); put("lastResult", lastResult); put("lastOk", lastOk)
 }
 
-private fun pairFromJson(o: JSONObject) = SyncPair(
+/** [savedHost]: pairs from before "ownPc" follow the saved PC if they already use it. */
+private fun pairFromJson(o: JSONObject, savedHost: String) = SyncPair(
     id = o.getString("id"), name = o.optString("name"), host = o.optString("host"),
     share = o.optString("share"), username = o.optString("username"),
     password = Crypto.dec(o.optString("password")),
+    ownPc = o.optBoolean("ownPc", savedHost.isEmpty() || !o.optString("host").trim().equals(savedHost, true)),
     remotePath = o.optString("remotePath"), localPath = o.optString("localPath"),
     mode = enumOr(o.optString("mode"), SyncMode.TWO_WAY),
     syncDeletions = o.optBoolean("syncDeletions", false),
@@ -177,8 +184,9 @@ object PairStore {
         val f = File(dir, "pairs.json")
         if (f.exists()) {
             try {
+                val saved = try { JSONObject(File(dir, "settings.json").readText()).getJSONObject("pc").optString("host").trim() } catch (_: Exception) { "" }
                 val arr = JSONArray(f.readText())
-                pairs.value = (0 until arr.length()).map { pairFromJson(arr.getJSONObject(it)) }
+                pairs.value = (0 until arr.length()).map { pairFromJson(arr.getJSONObject(it), saved) }
             } catch (_: Exception) {
             }
         }
@@ -198,6 +206,21 @@ object PairStore {
                 cleanPath(old.remotePath) != cleanPath(p.remotePath) || old.localPath != p.localPath)
         ) resetState(p.id)
         pairs.value = if (old == null) pairs.value + p else pairs.value.map { if (it.id == p.id) p else it }
+        save()
+    }
+
+    /**
+     * The saved PC changed: gives its details to every pair that uses it. [samePc] when only the address or
+     * sign-in is new; otherwise each pair starts over, so nothing missing on the new PC counts as deleted.
+     */
+    @Synchronized
+    fun linkPc(pc: SavedPc, samePc: Boolean) {
+        pairs.value = pairs.value.map { p ->
+            if (p.ownPc) p else {
+                if (!samePc && p.host != pc.host) resetState(p.id)
+                p.copy(host = pc.host, username = pc.username, password = pc.password)
+            }
+        }
         save()
     }
 
@@ -230,10 +253,14 @@ object PairStore {
 }
 
 /** The PC saved once in Settings and offered as the default for new folder pairs. */
-data class SavedPc(val host: String = "", val share: String = "", val username: String = "", val password: String = "") {
+data class SavedPc(
+    val host: String = "", val username: String = "", val password: String = "",
+    /** Its Windows name, learned from the network; used to find it when its address changes. */
+    val name: String = "",
+) {
     val isSet: Boolean get() = host.isNotBlank()
     /** A pair-shaped view of these details so the existing [Smb] code can use them. */
-    fun asPair() = SyncPair(host = host, share = share, username = username, password = password)
+    fun asPair() = SyncPair(host = host, username = username, password = password)
 }
 
 /** Choices for the global speed limit, in KB/s; 0 = no limit. */
@@ -251,7 +278,13 @@ data class PhotoSettings(
     val phoneFolder: String = "/storage/emulated/0/DCIM",
     /** Folder inside the saved PC's share, '/' separated. */
     val pcFolder: String = "",
+    /** The shared folder on the PC that [pcFolder] is in. */
+    val pcShare: String = "",
     val auto: Boolean = false,
+    val schedType: SchedType = SchedType.INTERVAL,
+    /** For DAILY, as in [SyncPair]. */
+    val dailyAt: Int = 22 * 60,
+    val days: Int = ALL_DAYS,
     val intervalMin: Long = 60,
     val wifiOnly: Boolean = true,
     val chargingOnly: Boolean = false,
@@ -294,10 +327,13 @@ data class PhotoSettings(
     val lastSwapRun: Long = 0,
 ) {
     /** The PC side of a photo backup, shaped like a folder pair so [Smb] can use it. */
-    fun target(pc: SavedPc) = pc.asPair().copy(remotePath = pcFolder)
+    fun target(pc: SavedPc) = pc.asPair().copy(share = pcShare, remotePath = pcFolder)
+    /** The top of the shared folder, where notes for the PC app go. */
+    fun shareTop(pc: SavedPc) = pc.asPair().copy(share = pcShare)
+    /** The schedule in the form the shared editor and scheduler use. */
+    fun schedule() = SyncPair(id = PHOTOS_ID, schedType = schedType, intervalMin = intervalMin, dailyAt = dailyAt, days = days, wifiOnly = wifiOnly, chargingOnly = chargingOnly)
 }
 
-val PHOTO_INTERVALS = listOf(15L, 30L, 60L, 360L, 1440L)
 val RECHECK_DAYS = listOf(0, 1, 3, 7, 10, 30)
 val SWAP_AFTER_DAYS = listOf(0, 7, 30, 90)
 val TRASH_HOURS = listOf(0, 2, 24, 168, 720)
@@ -332,14 +368,15 @@ object SettingsStore {
         if (file != null) return
         val f = File(ctx.applicationContext.filesDir, "settings.json")
         file = f
+        phoneId = android.provider.Settings.Secure.getString(ctx.contentResolver, android.provider.Settings.Secure.ANDROID_ID)
+            ?.let { id -> java.security.MessageDigest.getInstance("SHA-256").digest(id.toByteArray()).take(6).joinToString("") { "%02x".format(it) } } ?: ""
         if (f.exists()) {
             try {
                 val o = JSONObject(f.readText())
                 val pc = o.optJSONObject("pc")
                 settings.value = AppSettings(
                     pc = if (pc == null) SavedPc() else SavedPc(
-                        pc.optString("host"), pc.optString("share"), pc.optString("username"),
-                        Crypto.dec(pc.optString("password")),
+                        pc.optString("host"), pc.optString("username"), Crypto.dec(pc.optString("password")), pc.optString("name"),
                     ),
                     // Older versions had one limit for both directions.
                     uploadLimitKb = o.optInt("uploadLimitKb", o.optInt("speedLimitKb", 0)).coerceAtLeast(0),
@@ -348,6 +385,10 @@ object SettingsStore {
                         val d = PhotoSettings()
                         PhotoSettings(
                             phoneFolder = j.optString("phoneFolder", d.phoneFolder), pcFolder = j.optString("pcFolder"),
+                            // The shared folder used to be part of the saved PC.
+                            pcShare = j.optString("pcShare", pc?.optString("share") ?: ""),
+                            schedType = enumOr(j.optString("schedType"), SchedType.INTERVAL),
+                            dailyAt = j.optInt("dailyAt", 22 * 60), days = j.optInt("days", ALL_DAYS),
                             auto = j.optBoolean("auto", false), intervalMin = j.optLong("intervalMin", 60),
                             wifiOnly = j.optBoolean("wifiOnly", true), chargingOnly = j.optBoolean("chargingOnly", false),
                             lastRun = j.optLong("lastRun"), lastResult = j.optString("lastResult"), lastOk = j.optBoolean("lastOk", true),
@@ -375,14 +416,15 @@ object SettingsStore {
         val s = settings.value
         val o = JSONObject().apply {
             put("pc", JSONObject().apply {
-                put("host", s.pc.host); put("share", s.pc.share); put("username", s.pc.username)
+                put("host", s.pc.host); put("name", s.pc.name); put("username", s.pc.username)
                 put("password", Crypto.enc(s.pc.password))
             })
             put("uploadLimitKb", s.uploadLimitKb)
             put("downloadLimitKb", s.downloadLimitKb)
             put("photos", JSONObject().apply {
                 val p = s.photos
-                put("phoneFolder", p.phoneFolder); put("pcFolder", p.pcFolder); put("auto", p.auto)
+                put("phoneFolder", p.phoneFolder); put("pcFolder", p.pcFolder); put("pcShare", p.pcShare); put("auto", p.auto)
+                put("schedType", p.schedType.name); put("dailyAt", p.dailyAt); put("days", p.days)
                 put("intervalMin", p.intervalMin); put("wifiOnly", p.wifiOnly); put("chargingOnly", p.chargingOnly)
                 put("lastRun", p.lastRun); put("lastResult", p.lastResult); put("lastOk", p.lastOk); put("configured", p.configured); put("shrinkVideos", p.shrinkVideos)
                 put("recheckDays", p.recheckDays); put("lastRecheck", p.lastRecheck)

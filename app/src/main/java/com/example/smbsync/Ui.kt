@@ -6,6 +6,11 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.text.format.DateUtils
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -284,6 +289,20 @@ fun dayLabel(ctx: Context, time: Long): String {
     return "$day $clock"
 }
 
+/** Moves between pages with a short slide and fade: in from the right, back out to the right. */
+@Composable
+fun <T> PageSwitch(page: T, forward: Boolean, content: @Composable (T) -> Unit) {
+    val dir = if (forward) 1 else -1
+    androidx.compose.animation.AnimatedContent(
+        page, Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface), label = "page",
+        transitionSpec = {
+            val move = androidx.compose.animation.core.tween<androidx.compose.ui.unit.IntOffset>(250)
+            (slideInHorizontally(move) { dir * it / 12 } + fadeIn(androidx.compose.animation.core.tween(200, 50))) togetherWith
+                (slideOutHorizontally(move) { -dir * it / 12 } + fadeOut(androidx.compose.animation.core.tween(100)))
+        },
+    ) { content(it) }
+}
+
 // ---------------------------------------------------------------- problems
 
 /** One problem: the file and what went wrong, or for the whole run the error and what to do. */
@@ -330,7 +349,7 @@ fun ProblemsCard(problems: List<Problem>, busy: Boolean, onRetry: () -> Unit, on
     if (problems.isEmpty()) return
     val cs = MaterialTheme.colorScheme
     val one = problems.singleOrNull()?.takeIf { it.rel.isEmpty() }
-    val canRetry = one?.err != Err.HELD && one?.err != Err.PERMISSION
+    val canRetry = one?.err !in setOf(Err.HELD, Err.PERMISSION, Err.PC_MOVED, Err.OTHER_PHONE, Err.OVERLAP)
     CardBox(cs.problemCard) {
         Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(one?.err?.title ?: plural(problems.size, "problem"), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
@@ -338,11 +357,29 @@ fun ProblemsCard(problems: List<Problem>, busy: Boolean, onRetry: () -> Unit, on
             else TextButton(enabled = !busy, onClick = onRetry) { Text(if (one != null || problems.size == 1) "Retry" else "Retry all") }
         }
         if (one != null) Text(
-            one.err.hint + if (one.err == Err.APP_OFF || one.err == Err.APP_SILENT || one.err == Err.HELD) "\n" + one.detail.removeSuffix(" Tap to review.") else "",
+            one.err.hint + when (one.err) {
+                Err.APP_OFF, Err.APP_SILENT, Err.HELD, Err.OTHER_PHONE -> "\n" + one.detail.removeSuffix(" Tap to review.")
+                Err.PC_MOVED -> "\nNow at ${one.detail}"
+                else -> ""
+            },
             Modifier.fillMaxWidth().clickable { onOpen(one) }.padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
             style = MaterialTheme.typography.bodyMedium,
         ) else ProblemRows(problems, onOpen)
     }
+}
+
+/** The button for a problem that needs more than trying again: its label and what it does. Null for the others. */
+fun problemFix(ctx: Context, owner: String, p: Problem): Pair<String, () -> Unit>? = when (p.err) {
+    Err.HELD -> "Delete files" to { Scheduler.syncNow(ctx, owner, allowDeletes = true) }
+    Err.OTHER_PHONE -> "Use this phone" to { Scheduler.syncNow(ctx, owner, takeOver = true) }
+    Err.PC_MOVED -> "Use ${p.detail}" to {
+        val pc = SettingsStore.settings.value.pc.copy(host = p.detail)
+        SettingsStore.update { it.copy(pc = pc) }
+        PairStore.linkPc(pc, samePc = true)
+        ProblemStore.clear(owner)
+        Scheduler.syncNow(ctx, owner)
+    }
+    else -> null
 }
 
 /** Everything known about one problem, with what can be done about it. */

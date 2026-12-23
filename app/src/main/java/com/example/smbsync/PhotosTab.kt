@@ -34,7 +34,7 @@ fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSettings: ()
     val running by SyncStatus.running.collectAsState()
     val progress = running[PHOTOS_ID]
     val ps = settings.photos
-    val pcReady = settings.pc.isSet && cleanShare(settings.pc.share).isNotEmpty()
+    val pcReady = settings.pc.isSet && cleanShare(ps.pcShare).isNotEmpty()
     val on = ps.auto && ps.configured
     val target = ps.target(settings.pc)
     val storageRoot = remember { Environment.getExternalStorageDirectory().absolutePath }
@@ -91,7 +91,7 @@ fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSettings: ()
                     Smb(t).use { smb -> smb.connect(); putMarker(smb, markerJson(p), System.currentTimeMillis()) }
                     // Switched on (or resumed): ask the PC to look at this folder now.
                     if (p.auto && p.shrinkVideos && !p.shrinkPaused) {
-                        Smb(SettingsStore.settings.value.pc.asPair()).use { root ->
+                        Smb(p.shareTop(SettingsStore.settings.value.pc)).use { root ->
                             root.connect()
                             requestShrink(root, p.pcFolder, System.currentTimeMillis())
                         }
@@ -114,7 +114,7 @@ fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSettings: ()
             note = withContext(Dispatchers.IO) {
                 try {
                     Smb(p.target(pc)).use { smb -> smb.connect(); putMarker(smb, markerJson(p), System.currentTimeMillis()) }
-                    Smb(pc.asPair()).use { root -> root.connect(); requestStop(root, System.currentTimeMillis()) }
+                    Smb(p.shareTop(pc)).use { root -> root.connect(); requestStop(root, System.currentTimeMillis()) }
                     null
                 } catch (e: Exception) {
                     "Couldn't reach the PC to stop it (${friendlyError(e)})"
@@ -154,8 +154,8 @@ fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSettings: ()
         if (!hasStorage) Notice("Storage permission needed", "Allow \"All files access\" to read your photos.", "Open settings", grantStorage)
         if (!pcReady) CardBox {
             Column(Modifier.padding(16.dp)) {
-                Text("No PC set up", style = MaterialTheme.typography.titleMedium)
-                Text("Choose the PC and folder to back up to.", style = small, color = dim)
+                Text(if (settings.pc.isSet) "No PC folder chosen" else "No PC set up", style = MaterialTheme.typography.titleMedium)
+                Text(if (settings.pc.isSet) "Choose where to back up to." else "Choose the PC and folder to back up to.", style = small, color = dim)
                 Spacer(Modifier.height(10.dp))
                 Button(onClick = openSettings) { Text("Set up") }
             }
@@ -230,17 +230,16 @@ fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSettings: ()
 
     if (showFiles && lastFiles != null) LastBackupSheet(lastFiles, ps.phoneFolder) { showFiles = false }
     open?.let { p ->
-        val held = p.err == Err.HELD
+        val fix = problemFix(ctx, PHOTOS_ID, p)
         ProblemSheet(
             p, ps.phoneFolder, "Photo backup", { open = null },
             onRetry = when {
                 p.err == Err.PERMISSION -> grantStorage
                 busyNow -> null
-                held -> ({ Scheduler.syncNow(ctx, PHOTOS_ID, allowDeletes = true) })
-                else -> ({ Scheduler.syncNow(ctx, PHOTOS_ID, retry = true) })
+                else -> fix?.second ?: { Scheduler.syncNow(ctx, PHOTOS_ID, retry = true) }
             },
             onIgnore = if (p.rel.isEmpty()) null else ({ ProblemStore.ignore(PHOTOS_ID, p.key) }),
-            retryLabel = if (held) "Delete files" else if (p.err == Err.PERMISSION) "Open settings" else "Retry",
+            retryLabel = if (p.err == Err.PERMISSION) "Open settings" else fix?.first ?: "Retry",
         )
     }
 
@@ -259,7 +258,7 @@ fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSettings: ()
                             else "${items.size} files, ${fmtBytes(items.sumOf { it.size })} to copy.",
                         )
                         if (turningOn) Text(
-                            "Then automatically every ${fmtInterval(ps.intervalMin)}" + (if (ps.wifiOnly) ", on Wi-Fi." else ".") +
+                            "Then: ${ps.schedule().scheduleText(android.text.format.DateFormat.is24HourFormat(ctx)).replaceFirstChar { it.lowercase() }}" + (if (ps.wifiOnly) ", on Wi-Fi." else ".") +
                                 " Folders and timing are in Settings.",
                             style = small, color = dim,
                         )
@@ -343,7 +342,7 @@ private val PlayIcon = filledIcon("Play", "M8,5v14l11,-7z")
 
 /** The PC folder as a Windows path, for the photo backup's PC side. */
 fun pcFolderLabel(pc: SavedPc, ps: PhotoSettings) =
-    "\\\\" + pc.host + "\\" + cleanShare(pc.share) + (if (ps.pcFolder.isBlank()) "" else "\\" + ps.pcFolder.replace('/', '\\'))
+    "\\\\" + pc.host + "\\" + cleanShare(ps.pcShare) + (if (ps.pcFolder.isBlank()) "" else "\\" + ps.pcFolder.replace('/', '\\'))
 
 /**
  * Part of Shrink videos: what the phone has freed and its trash. When [ask] is set (Shrink videos turned on

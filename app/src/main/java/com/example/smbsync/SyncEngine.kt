@@ -50,9 +50,10 @@ class SyncAbort(msg: String) : Exception(msg)
 
 /**
  * SCAN: one line per run saying how much was compared. ERROR lines are written with [errLine]. SHRUNK and
- * REPLACED hold "rel, size before, size after" and SKIPPED "rel, reason", split by [SEP]; their size is what was saved.
+ * REPLACED hold "rel, size before, size after" and SKIPPED "rel, reason", MOVED "from, to",
+ * split by [SEP]; their size is what was saved.
  */
-enum class LogType { START, END, FAILED, UP, DOWN, DEL_PHONE, DEL_PC, FOLDER, CONFLICT, ERROR, INFO, SCAN, SHRUNK, REPLACED, SKIPPED }
+enum class LogType { START, END, FAILED, UP, DOWN, DEL_PHONE, DEL_PC, FOLDER, CONFLICT, ERROR, INFO, SCAN, SHRUNK, REPLACED, SKIPPED, MOVED }
 
 /** Live state of a running sync. Byte counts are 0 until the list of changes is known. */
 data class Progress(
@@ -299,6 +300,13 @@ class SyncEngine(
         } catch (e: Exception) {
             if (rel.isEmpty() || !smb.isConnected) throw e
             log(LogType.ERROR, errLine(fileErr(e, Err.READ_DIR), rel, rawError(e)), 0)
+            unknown += rel
+            return
+        }
+        // Photo backup keeps full-quality originals here; syncing over them could replace them with small copies.
+        if (kids.any { it.dir && it.name == APP_DIR } && try { smb.stat((if (rel.isEmpty()) "" else "$rel/") + MARKER); true } catch (_: Exception) { false }) {
+            if (rel.isEmpty()) throw SyncAbort(OVERLAP)
+            log(LogType.ERROR, errLine(Err.OVERLAP, rel, "Left out of this sync"), 0)
             unknown += rel
             return
         }

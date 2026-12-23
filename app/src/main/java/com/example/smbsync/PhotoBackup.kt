@@ -49,6 +49,27 @@ fun shrinkPart(text: String): String = SHRINK_PART.find(text)?.value?.replace(Re
 fun markerEnabled(text: String): Boolean =
     flag(text, "enabled") && flag(text, "shrinkVideos") && !Regex(""""paused"\s*:\s*true""").containsMatchIn(text)
 
+/** Tells this phone from others in the marker; the same after a reinstall. Set at start. */
+var phoneId = ""
+
+private fun textOf(marker: String, key: String) = Regex(""""$key"\s*:\s*"([^"]*)"""").find(marker)?.groupValues?.get(1) ?: ""
+
+private fun readMarker(pc: Remote): String? = try {
+    val buf = java.io.ByteArrayOutputStream()
+    pc.download(MARKER, buf, {}, { false })
+    buf.toString(Charsets.UTF_8.name())
+} catch (_: Exception) {
+    null
+}
+
+/** The name of another phone that already backs up to this folder, or null. */
+fun otherPhone(pc: Remote): String? {
+    if (!pc.isConnected) pc.connect()
+    val m = readMarker(pc) ?: return null
+    val id = textOf(m, "phoneId")
+    return if (id.isEmpty() || phoneId.isEmpty() || id == phoneId) null else textOf(m, "phone").ifEmpty { "another phone" }
+}
+
 /** Marker contents for this phone; `enabled` and `shrinkVideos` mirror the two switches. */
 fun markerJson(ps: PhotoSettings): String = """{
   "app": "SMB Sync",
@@ -58,6 +79,7 @@ fun markerJson(ps: PhotoSettings): String = """{
   "shrinkVideos": ${ps.shrinkVideos},
   "paused": ${ps.shrinkPaused},
   "shrink": {"minSizeMb": ${ps.minSizeMb}, "above": ${ps.aboveP}, "target": ${ps.targetP}, "hdr": "${ps.hdrMode}", "slowMotion": ${ps.shrinkSlowMo}, "quality": "${ps.quality}", "minSavingPercent": ${ps.minSavingPercent}},
+  "phoneId": "$phoneId",
   "phone": "${(android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL).replace("\"", "")}",
   "phoneFolder": "${ps.phoneFolder.replace("\\", "/").replace("\"", "")}",
   "updated": ${System.currentTimeMillis()}
@@ -68,7 +90,7 @@ fun markerJson(ps: PhotoSettings): String = """{
  * Makes sure the marker in the PC folder exists and says the same On/Off as [text]. An existing marker with
  * the same On/Off is left alone. Only ever writes inside the app's own .smbsync folder.
  */
-fun putMarker(pc: Remote, text: String, now: Long, stopped: () -> Boolean = { false }): Boolean {
+fun putMarker(pc: Remote, text: String, now: Long, stopped: () -> Boolean = { false }, takeOver: Boolean = false): Boolean {
     val have = try {
         val buf = java.io.ByteArrayOutputStream()
         pc.download(MARKER, buf, {}, stopped)
@@ -77,7 +99,12 @@ fun putMarker(pc: Remote, text: String, now: Long, stopped: () -> Boolean = { fa
         null
     }
     // Rewritten only when the switches or the shrink settings changed.
-    if (have != null && markerEnabled(have) == markerEnabled(text) && shrinkPart(have) == shrinkPart(text)) return false
+    if (have != null) {
+        val theirs = textOf(have, "phoneId")
+        val mine = textOf(text, "phoneId")
+        if (theirs.isNotEmpty() && theirs != mine && !takeOver) return false // another phone's folder
+        if (theirs == mine && markerEnabled(have) == markerEnabled(text) && shrinkPart(have) == shrinkPart(text)) return false
+    }
     pc.mkdirs(APP_DIR)
     pc.upload(MARKER, text.toByteArray().inputStream(), now, {}, stopped)
     return true

@@ -1,15 +1,15 @@
 # SMB Sync
 
 Android app that backs up a phone's photos and videos to a PC and keeps folders in sync with shared
-folders on a PC over SMB (Windows file sharing), in the spirit of FolderSync. Version 2.3.
+folders on a PC over SMB (Windows file sharing), in the spirit of FolderSync. Version 2.4.
 
 The app has three tabs: **Photos**, **Folders** and **Settings**.
 
 ## Photo backup
 
-- Copies new photos and videos from a phone folder (DCIM by default) to a PC folder, at full quality.
-  Runs every 15 min to 1 day, on Wi-Fi only or while charging if you choose. **Back up now** waits for
-  photos saved seconds ago.
+- Copies new photos and videos from a phone folder (DCIM by default) to a PC folder, at full quality. Runs every few
+  minutes, hours or days, at a set time, soon after new photos (Android watches, the app doesn't keep running), or only
+  when started; on Wi-Fi only or while charging if you choose. **Back up now** waits for photos saved seconds ago.
 - Never overwrites: a different file with the same name on the PC is kept, the new one becomes `name (2).ext`.
 - **Shrink videos** (needs the PC app in `tools/video-shrinker`): after a backup the phone asks the PC to make
   1080p HEVC copies of big videos (HDR kept), shows the progress, then swaps each video on the phone for its
@@ -25,6 +25,11 @@ The app has three tabs: **Photos**, **Folders** and **Settings**.
   videos swapped before that existed.
 - **Last backed up** shows the files of the most recent backup that copied anything.
 - iPhone videos shrink too; their extra spatial-audio track stays only in the original on the PC.
+- Moving or renaming a shrunk video on the phone moves its original on the PC the same way (all files, in both
+  directions, with Sync deletions on). If it isn't clear which file it was, the original stays where it is.
+- After a reinstall the PC's list tells the app which videos are small copies, so they aren't backed up again.
+- A folder pair can't use the photo backup's PC folder, whichever share leads to it. A second phone using the same
+  folder is noticed: its photos are copied, but nothing is shrunk or deleted until you choose the phone.
 - **Recheck** every N days compares every file with the PC again (off while Sync deletions is on).
 
 The app's files on the PC live in a hidden `.smbsync` folder inside the backup folder.
@@ -46,7 +51,8 @@ The app's files on the PC live in a hidden `.smbsync` folder inside the backup f
 - Schedule: manual, repeat every N minutes/hours/days, or at a set time on chosen weekdays
 - Wi-Fi-only and charging-only options
 - Exclude folders or name patterns per pair
-- Find PCs on the network, browse shares and folders, create folders
+- Find PCs on the network, browse shares and folders, create folders; pairs follow the saved PC's address and sign-in
+- If the PC gets a new address, it is found by its name and offered
 - Live transfer stats and a per-pair log
 
 ## Build
@@ -93,6 +99,7 @@ Everything is in `app/src/main/java/com/example/smbsync/`:
 | `Ui.kt`, `Pickers.kt` | Shared rows, cards, icons and dialogs; folder, share and PC pickers |
 | `Problems.kt` | Error codes, what is wrong right now, and how a run is logged |
 | `PhotoBackup.kt` | Photo backup (copy only) and the notes it leaves for the PC app |
+| `Moves.kt` | Following moved files, the PC's list of shrunk videos, folders that must not overlap |
 | `VideoSwap.kt` | Swapping videos for the PC's small copies, with checks and the app's trash |
 | `DeleteSync.kt` | Sync deletions for photo backup |
 | `ShrinkerCard.kt` | The PC app's progress on the Photos tab |

@@ -38,7 +38,7 @@ fun FoldersScreen(hasStorage: Boolean, grantStorage: () -> Unit, hasLan: Boolean
         topBar = {
             TopAppBar(title = { Text("Folders") }, actions = {
                 if (pairs.size > 1) TextButton(onClick = { pairs.forEach { Scheduler.syncNow(ctx, it.id) } }) { Text("Sync all") }
-                TextButton(onClick = { onLog(null) }) { Text("Log") }
+                if (pairs.isNotEmpty()) TextButton(onClick = { onLog(null) }) { Text("Log") }
             })
         },
         floatingActionButton = {
@@ -72,16 +72,18 @@ fun FoldersScreen(hasStorage: Boolean, grantStorage: () -> Unit, hasLan: Boolean
     }
     open?.let { (id, pr) ->
         val pair = pairs.firstOrNull { it.id == id }
+        val fix = problemFix(ctx, id, pr)
         if (pair == null) open = null
         else ProblemSheet(
             pr, pair.localPath, pair.name, { open = null },
             onRetry = when {
                 pr.err == Err.PERMISSION -> grantStorage
+                pr.err == Err.OVERLAP -> ({ onEdit(id) })
                 running[id] != null -> null
-                else -> ({ Scheduler.syncNow(ctx, id) })
+                else -> fix?.second ?: { Scheduler.syncNow(ctx, id) }
             },
             onIgnore = if (pr.rel.isEmpty()) null else ({ ProblemStore.ignore(id, pr.key) }),
-            retryLabel = if (pr.err == Err.PERMISSION) "Open settings" else "Retry",
+            retryLabel = if (pr.err == Err.PERMISSION) "Open settings" else if (pr.err == Err.OVERLAP) "Edit pair" else fix?.first ?: "Retry",
         )
     }
 }
