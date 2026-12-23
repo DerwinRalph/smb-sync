@@ -22,6 +22,38 @@ fun saveBackedUp(f: File, list: Collection<BackedUp>) {
     if (!tmp.renameTo(f)) { f.delete(); tmp.renameTo(f) }
 }
 
+/** Adds a line to one of the app's lists; a line cut short by a crash never runs into the new one. */
+fun appendLine(f: File, line: String) {
+    val torn = f.length() > 0 && java.io.RandomAccessFile(f, "r").use { it.seek(it.length() - 1); it.read() != '\n'.code }
+    f.appendText((if (torn) "\n" else "") + line + "\n")
+}
+
+/** What is in the PC's folders, each read once. */
+class PcListing(private val pc: Remote) {
+    private val dirs = HashMap<String, Map<String, Meta>?>()
+
+    /** The folder's contents by lower-case name; empty = the folder is gone, null = couldn't tell. */
+    fun dir(dir: String): Map<String, Meta>? = dirs.getOrPut(dir) {
+        try {
+            pc.list(dir).associateBy { it.name.lowercase() }
+        } catch (_: Exception) {
+            if (dir.isEmpty()) return@getOrPut try { if (pc.baseExists()) null else emptyMap() } catch (_: Exception) { null }
+            // The folder is only "gone" if its parent can be listed and doesn't have it.
+            val parent = dir(dir.substringBeforeLast('/', "")) ?: return@getOrPut null
+            if (parent.containsKey(dir.substringAfterLast('/').lowercase())) null else emptyMap()
+        }
+    }
+
+    fun knows(rel: String) = dir(rel.substringBeforeLast('/', "")) != null
+
+    /** The file at [rel]. Versions before 2.4.1 noted names with spaces or dots at the ends that the PC keeps without. */
+    fun file(rel: String): Meta? {
+        val d = dir(rel.substringBeforeLast('/', "")) ?: return null
+        val name = rel.substringAfterLast('/').lowercase()
+        return listOf(name, name.trim(), pcName(name)).firstNotNullOfOrNull { n -> d[n]?.takeIf { !it.dir } }
+    }
+}
+
 /** A file somewhere, for finding out where another one went. */
 class Seen(val rel: String, val size: Long, val mtime: Long) {
     val name: String get() = rel.substringAfterLast('/')
@@ -50,7 +82,11 @@ fun freeRel(rel: String, taken: (String) -> Boolean): String {
     }
 }
 
-class MoveResult(val moved: Int, val old: Set<String>, val unsure: Set<String>)
+class MoveResult(
+    val moved: Int, val old: Set<String>, val unsure: Set<String>,
+    /** Small copies on the phone whose original isn't in this PC folder: not backed up here, so they need copying. */
+    val notBackedUp: Set<String> = emptySet(),
+)
 
 /**
  * Keeps the PC in step when a photo or video is moved to another album or renamed on the phone: its PC copy is
@@ -74,18 +110,27 @@ class FollowMoves(
         // stay forgotten. The ledger still knows them.
         val lost = swaps.values.filter { it.rel !in entries && it.origSize > 0 }.map { BackedUp(it.rel, it.origSize, it.copyMtime, it.rel) }
         val (here, away) = lost.partition { File(root, it.rel).isFile }
+        // Only if the original really is here. It isn't in a newly chosen PC folder, or when the video was deleted
+        // and then restored on the phone; taking it for "deleted on the PC" would delete the phone's copy.
+        val notHere = HashSet<String>()
         if (here.isNotEmpty()) {
-            here.forEach { entries[it.rel] = it }
-            saveBackedUp(stateFile, entries.values)
+            if (!pc.isConnected) pc.connect()
+            val listing = PcListing(pc)
+            val found = here.filter { b ->
+                if (!listing.knows(b.rel)) return@filter false
+                (listing.file(b.rel)?.size == b.size).also { if (!it) notHere += b.rel }
+            }
+            found.forEach { entries[it.rel] = it }
+            if (found.isNotEmpty()) saveBackedUp(stateFile, entries.values)
         }
         val missing = entries.values.filter { (all || it.rel in swaps) && !File(root, it.rel).isFile } + away
-        if (missing.isEmpty()) return MoveResult(0, emptySet(), emptySet())
+        if (missing.isEmpty()) return MoveResult(0, emptySet(), emptySet(), notHere)
         val new = ArrayList<Seen>()
         root.walkTopDown().onEnter { it == root || !it.name.startsWith(".") }.filter { it.isFile && !it.name.startsWith(".") }.forEach {
             val rel = it.relativeTo(root).invariantSeparatorsPath
-            if (rel !in entries) new += Seen(rel, it.length(), it.lastModified())
+            if (rel !in entries && rel !in notHere) new += Seen(rel, it.length(), it.lastModified())
         }
-        if (new.isEmpty()) return MoveResult(0, emptySet(), emptySet())
+        if (new.isEmpty()) return MoveResult(0, emptySet(), emptySet(), notHere)
         if (!pc.isConnected) pc.connect()
         val old = HashSet<String>()
         val unsure = HashSet<String>()
@@ -104,7 +149,7 @@ class FollowMoves(
             }
             if (onPc(e.target) != e.size) continue // no longer the file that was backed up
             try {
-                val dest = freeRel(to.rel) { onPc(it) != null }
+                val dest = freeRel(pcPath(to.rel)) { onPc(it) != null }
                 pc.mkdirs(dest.substringBeforeLast('/', ""))
                 pc.move(e.target, dest)
                 entries.remove(e.rel)
@@ -119,7 +164,7 @@ class FollowMoves(
                 log(LogType.ERROR, errLine(fileErr(ex, Err.MOVE), e.rel, rawError(ex)), 0)
             }
         }
-        return MoveResult(old.size, old, unsure)
+        return MoveResult(old.size, old, unsure, notHere)
     }
 
     /**

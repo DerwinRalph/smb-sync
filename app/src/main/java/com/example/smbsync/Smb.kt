@@ -127,7 +127,8 @@ class Smb(
     }
 
     private fun full(rel: String): String {
-        val r = cleanPath(rel)
+        // Not trimmed: a space at the end belongs to the name, and "a.jpg " must never stand for "a.jpg".
+        val r = rel.replace('\\', '/').split('/').filter { it.isNotEmpty() }.joinToString("/")
         val p = when {
             base.isEmpty() -> r
             r.isEmpty() -> base
@@ -262,6 +263,36 @@ fun splitHostPort(s: String): Pair<String, Int> {
     return m.groupValues[1] to m.groupValues[2].toInt()
 }
 
+/** Whether [e] means the connection itself is gone, so every other file would fail the same way. */
+fun lostConnection(e: Throwable): Boolean {
+    var t: Throwable? = e
+    repeat(10) {
+        val x = t ?: return false
+        if (x is com.hierynomus.protocol.transport.TransportException || x is java.net.SocketException ||
+            x is java.util.concurrent.TimeoutException || "has already been closed" in (x.message ?: "")) return true
+        t = x.cause
+    }
+    return false
+}
+
+private val RESERVED = Regex("(con|prn|aux|nul|com[1-9]|lpt[1-9])(\\..*)?", RegexOption.IGNORE_CASE)
+
+/** Whether a PC can't keep a file or folder under this name (it would change the name or refuse it). */
+fun badOnPc(name: String) = name.endsWith(' ') || name.endsWith('.') || RESERVED.matches(name) || name.any { it < ' ' || it in ":*?\"<>|" }
+
+/** The name the PC keeps [name] under: the same, unless Windows can't store it. */
+fun pcName(name: String): String {
+    var n = if (badOnPc(name)) name.map { if (it < ' ' || it in ":*?\"<>|") '_' else it }.joinToString("").trimEnd(' ', '.').ifEmpty { "_" } else name
+    if (RESERVED.matches(n)) n = "_$n"
+    if (n.length > 230) { // leaves room for the temporary name while copying
+        val ext = n.substringAfterLast('.', "").let { if (it.isEmpty() || it.length > 10) "" else ".$it" }
+        n = n.take(230 - ext.length).trimEnd(' ', '.') + ext
+    }
+    return n
+}
+
+fun pcPath(rel: String) = rel.split('/').joinToString("/") { pcName(it) }
+
 /** Turns low-level network/SMB errors into something readable. */
 fun friendlyError(e: Throwable): String {
     var t: Throwable? = e
@@ -275,7 +306,7 @@ fun friendlyError(e: Throwable): String {
         chain.any {
             it is java.net.ConnectException || it is java.net.UnknownHostException ||
                 it is java.net.NoRouteToHostException || it is java.net.SocketTimeoutException
-        } -> "PC not reachable"
+        } || lostConnection(e) -> "PC not reachable"
         "STATUS_LOGON_FAILURE" in text -> "Login failed – check username and password"
         "STATUS_ACCOUNT_DISABLED" in text && "'Guest'" in text -> "The PC doesn't allow guest access – enter your Windows username and password"
         "STATUS_ACCOUNT_DISABLED" in text -> "That Windows account is disabled"

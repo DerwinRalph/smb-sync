@@ -71,9 +71,9 @@ class ShrinkLeft(
 /**
  * Checks every video the backup knows ([stateFile]) that is still the original on the phone against the PC's
  * [manifest]. Videos the PC decided to leave alone (slow motion, already small) don't count, nor do those
- * stored on the PC under another name, which are never swapped.
+ * stored on the PC under another name, which are never swapped, nor the [small] copies already on this phone.
  */
-fun shrinkLeft(root: File, stateFile: File, manifest: Map<String, ShrunkEntry>, minAgeDays: Int, now: Long): ShrinkLeft {
+fun shrinkLeft(root: File, stateFile: File, manifest: Map<String, ShrunkEntry>, minAgeDays: Int, now: Long, small: Map<String, SwapLedger.Swap> = emptyMap()): ShrinkLeft {
     val known = LinkedHashMap<String, Long>()
     if (stateFile.exists()) stateFile.forEachLine { l ->
         val p = l.split('\t')
@@ -87,6 +87,7 @@ fun shrinkLeft(root: File, stateFile: File, manifest: Map<String, ShrunkEntry>, 
     val cutoff = now - minAgeDays * 86_400_000L
     for ((rel, size) in known) {
         val f = File(root, rel)
+        if (small[rel]?.copySize == size) continue // a small copy that was itself backed up
         if (!f.isFile || f.length() != size) continue // gone, or already the small copy
         val e = manifest[rel]
         when {
@@ -126,12 +127,14 @@ class SwapLedger(private val file: File) {
         val m = HashMap<String, Swap>()
         file.forEachLine { l ->
             val p = l.split('\t')
-            if (p.size >= 5) m[p[0]] = Swap(p[0], p[1].toLong(), p[2].toLong(), p[3].toLong(), p[4].toLong())
+            // A line cut short by a crash is skipped; the others still count.
+            val n = p.drop(1).map { it.toLongOrNull() }
+            if (p.size == 5 && n.none { it == null }) m[p[0]] = Swap(p[0], n[0]!!, n[1]!!, n[2]!!, n[3]!!)
         }
         return m
     }
 
-    fun add(s: Swap) = file.appendText("${s.rel}\t${s.copySize}\t${s.copyMtime}\t${s.origSize}\t${s.at}\n")
+    fun add(s: Swap) = appendLine(file, "${s.rel}\t${s.copySize}\t${s.copyMtime}\t${s.origSize}\t${s.at}")
 
     /** The video now has another name or album. */
     fun rename(from: String, to: String, mtime: Long) {
@@ -218,8 +221,74 @@ class SwapTrash(private val dir: File) {
             } else keep += l
         }
         if (index.exists()) index.writeText(keep.joinToString("") { "$it\n" })
+        // Copies the app was making when it was closed never got a line; their name says when they were made.
+        val listed = keep.map { it.substringBefore('\t') }.toHashSet()
+        dir.listFiles()?.forEach { f ->
+            val at = f.name.substringBefore('_', "").takeIf { it.length == 13 }?.toLongOrNull() ?: return@forEach
+            if (!f.isFile || f.name in listed || now - at < keepMs) return@forEach
+            val len = f.length()
+            if (f.delete()) freed += len
+        }
         return freed
     }
+}
+
+/**
+ * Notes which video is being replaced, so that if the app is closed or the phone dies halfway, the next run puts
+ * things right ([recover]). Empty while nothing is being replaced.
+ */
+class SwapJournal(private val file: File) {
+    /** The small copy is being fetched to [tmp]; the video itself isn't touched yet. */
+    fun fetching(rel: String, tmp: File) = file.writeText("$rel\t${tmp.path}\n")
+
+    fun replacing(rel: String, tmp: File, original: File, trashed: File, srcSha: String, newSha: String, mtime: Long, size: Long) {
+        val next = File(file.path + ".tmp")
+        FileOutputStream(next).use { o ->
+            o.write(listOf(rel, tmp.path, original.path, trashed.path, srcSha, newSha, mtime, size).joinToString("\t", postfix = "\n").toByteArray())
+            o.fd.sync()
+        }
+        if (!next.renameTo(file)) { file.delete(); next.renameTo(file) }
+    }
+
+    fun clear() { file.delete() }
+
+    /** Finishes or undoes a replacement that was cut off. Call before anything looks at the phone's videos. */
+    fun recover(trash: SwapTrash, ledger: SwapLedger, now: Long, log: (LogType, String, Long) -> Unit, scanned: (File) -> Unit) {
+        if (!file.exists()) return
+        val p = file.readText().trimEnd('\n').split('\t')
+        p.getOrNull(1)?.let { File(it) }?.takeIf { it.name.endsWith(".smbsync-new") }?.delete()
+        val mtime = p.getOrNull(6)?.toLongOrNull()
+        val size = p.getOrNull(7)?.toLongOrNull()
+        if (mtime == null || size == null) return clear() // the video itself wasn't touched
+        val rel = p[0]
+        val video = File(p[2])
+        val saved = File(p[3])
+        if (!video.isFile) return clear() // deleted or moved since; the original stays in the trash for its time
+        val sha = sha256(video)
+        try {
+            if (sha == p[5]) {
+                video.setLastModified(mtime)
+                if (rel !in ledger.all()) ledger.add(SwapLedger.Swap(rel, video.length(), video.lastModified(), size, now))
+            } else if (sha == p[4]) {
+                video.setLastModified(mtime)
+                trash.forget(saved)
+            } else {
+                if (!saved.isFile || sha256(saved) != p[4]) throw IllegalStateException("its saved original is gone")
+                overwrite(saved, video)
+                if (sha256(video) != p[4]) throw IllegalStateException("it couldn't be written")
+                video.setLastModified(mtime)
+                trash.forget(saved)
+                log(LogType.INFO, "Repaired $rel: the app was closed while replacing it", 0)
+            }
+            scanned(video)
+            clear()
+        } catch (e: Exception) {
+            log(LogType.ERROR, errLine(Err.REPLACE, rel, "Interrupted earlier and not repaired: ${e.message}. The original is on the PC."), 0)
+            if (!saved.isFile) clear()
+        }
+    }
+
+    val pending: Boolean get() = file.exists()
 }
 
 /** One video the phone can swap: the phone's original and the PC's small copy of it. */
@@ -257,6 +326,7 @@ class VideoSwap(
     private val freeSpace: () -> Long = { root.usableSpace },
     /** Frees space if it can (empties the app's trash when it isn't kept). */
     private val makeSpace: () -> Unit = {},
+    private val journal: SwapJournal? = null,
 ) {
     fun manifest(): Map<String, ShrunkEntry> {
         if (!pc.isConnected) pc.connect()
@@ -302,7 +372,8 @@ class VideoSwap(
             // 2. That original is still on the PC.
             val onPc = try {
                 pc.stat(it.rel).size
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                if (lostConnection(e)) throw SyncAbort("PC not reachable")
                 -1L
             }
             if (onPc != it.size) return@forEachIndexed skip(it.rel, "the original is no longer on the PC")
@@ -316,10 +387,12 @@ class VideoSwap(
             }
             // 3. Fetch the small copy next to the original and check it.
             val tmp = File(original.parentFile, ".${original.name}.smbsync-new")
+            journal?.fetching(it.rel, tmp)
             try {
                 FileOutputStream(tmp).use { out -> pc.download("$APP_DIR/1080p/${it.rel}", out, {}, stopped) }
             } catch (e: Exception) {
                 tmp.delete()
+                if (lostConnection(e)) throw SyncAbort("PC not reachable")
                 return@forEachIndexed skip(it.rel, "couldn't fetch the copy (${friendlyError(e)})")
             }
             if (tmp.length() != it.copySize || sha256(tmp) != it.copySha) {
@@ -343,6 +416,7 @@ class VideoSwap(
                 return@forEachIndexed skip(it.rel, e.message ?: "couldn't copy it to the trash")
             }
             try {
+                journal?.replacing(it.rel, tmp, original, trashed, it.srcSha, newSha, mtime, it.size)
                 overwrite(tmp, original)
                 if (original.length() != newSize || sha256(original) != newSha) throw IllegalStateException("copy didn't land intact")
             } catch (e: Exception) {
@@ -352,7 +426,7 @@ class VideoSwap(
                 } catch (_: Exception) {
                     false
                 }
-                if (back) trash.forget(trashed)
+                if (back) { trash.forget(trashed); journal?.clear() }
                 original.setLastModified(mtime)
                 tmp.delete()
                 return@forEachIndexed skip(it.rel, if (back) "couldn't put the copy in place; original kept" else "couldn't put the copy in place; original is in the app's trash")
@@ -360,6 +434,7 @@ class VideoSwap(
             tmp.delete()
             original.setLastModified(mtime)
             ledger.add(SwapLedger.Swap(it.rel, original.length(), original.lastModified(), it.size, now()))
+            journal?.clear()
             scanned(original)
             swapped++
             freed += it.saves

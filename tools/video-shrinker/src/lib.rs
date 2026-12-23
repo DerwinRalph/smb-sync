@@ -493,20 +493,32 @@ pub fn manifest_path(state: &Path) -> PathBuf {
 /// Latest entry per file (the file is append-only; later lines win).
 pub fn load_manifest(path: &Path) -> HashMap<String, Entry> {
     let mut m = HashMap::new();
-    if let Ok(f) = fs::File::open(path) {
-        for line in std::io::BufReader::new(f).lines().map_while(Result::ok) {
-            if let Ok(e) = serde_json::from_str::<Entry>(&line) {
-                m.insert(e.rel.clone(), e);
-            }
+    // A damaged line costs only itself, never the lines after it.
+    for line in read_text(path).unwrap_or_default().lines() {
+        if let Ok(e) = serde_json::from_str::<Entry>(line.trim_matches('\0')) {
+            m.insert(e.rel.clone(), e);
         }
     }
     m
 }
 
+/// Reads a list; bytes damaged by a crash or a bad disk don't make the rest of it unreadable.
+fn read_text(path: &Path) -> std::io::Result<String> {
+    fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
 pub fn append_manifest(path: &Path, e: &Entry) -> std::io::Result<()> {
     fs::create_dir_all(path.parent().unwrap())?;
-    let mut f = fs::OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(f, "{}", serde_json::to_string(e).unwrap())
+    use std::io::{Seek, SeekFrom};
+    let mut f = fs::OpenOptions::new().create(true).append(true).read(true).open(path)?;
+    // If the last line was cut short, this one starts on its own line.
+    let mut last = [b'\n'];
+    if f.metadata()?.len() > 0 {
+        f.seek(SeekFrom::End(-1))?;
+        f.read_exact(&mut last)?;
+    }
+    let start = if last[0] == b'\n' { "" } else { "\n" };
+    f.write_all(format!("{start}{}\n", serde_json::to_string(e).unwrap()).as_bytes())
 }
 
 // ------------------------------------------------------------------ encoding
@@ -1398,6 +1410,26 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_list_line_costs_only_itself() {
+        let d = std::env::temp_dir().join(format!("shrinktest-damaged-{}", std::process::id()));
+        let p = d.join("manifest.jsonl");
+        let e = |rel: &str| serde_json::from_str::<Entry>(&format!(r#"{{"rel":"{rel}","src_size":1,"src_mtime":1,"src_sha256":"","status":"shrunk","at":1}}"#)).unwrap();
+        append_manifest(&p, &e("a.mp4")).unwrap();
+        fs::OpenOptions::new().append(true).open(&p).unwrap().write_all(b"\xff\xfe\0 damaged\n{\"rel\":\"cut sho").unwrap();
+        append_manifest(&p, &e("b.mp4")).unwrap();
+        append_manifest(&p, &e("c.mp4")).unwrap();
+        let m = load_manifest(&p);
+        fs::create_dir_all(d.join(APP_DIR)).unwrap();
+        fs::write(d.join(APP_DIR).join("swapped.tsv"), b"x.mp4\t1\n\xff\t2\ny.mp4\t3\n").unwrap();
+        let s = read_swapped(&d);
+        let _ = fs::remove_dir_all(&d);
+        let mut have: Vec<_> = m.keys().cloned().collect();
+        have.sort();
+        assert_eq!(have, ["a.mp4", "b.mp4", "c.mp4"]);
+        assert!(s.contains("x.mp4") && s.contains("y.mp4"));
+    }
+
+    #[test]
     fn ffmpeg_command_matches_the_tested_one() {
         let aac = audio_args(&["aac".to_string()], false).unwrap();
         let p = Probe::default();
@@ -1947,7 +1979,7 @@ pub fn watch_for_requests(
 /// The videos a phone has swapped for their small copies, from `<backup>\.smbsync\swapped.tsv`
 /// (one "rel<TAB>copy size" line each, written by the phone).
 pub fn read_swapped(src: &Path) -> std::collections::HashSet<String> {
-    fs::read_to_string(src.join(APP_DIR).join("swapped.tsv"))
+    read_text(&src.join(APP_DIR).join("swapped.tsv"))
         .map(|t| {
             t.lines()
                 .filter_map(|l| l.split('\t').next())
@@ -1962,7 +1994,7 @@ pub fn read_swapped(src: &Path) -> std::collections::HashSet<String> {
 /// file is removed, so a video that fails again isn't tried over and over.
 pub fn take_retries(src: &Path) -> std::collections::HashSet<String> {
     let f = src.join(APP_DIR).join("retry.tsv");
-    let Ok(t) = fs::read_to_string(&f) else { return Default::default() };
+    let Ok(t) = read_text(&f) else { return Default::default() };
     let _ = fs::remove_file(&f);
     t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
 }
@@ -1987,7 +2019,7 @@ pub fn recycle_phone_deletes(src: &Path, log: &mut dyn FnMut(&str)) -> usize {
 
 fn recycle_with(src: &Path, log: &mut dyn FnMut(&str), bin: &dyn Fn(&Path) -> bool) -> usize {
     let list = src.join(APP_DIR).join("deleted.tsv");
-    let Ok(text) = fs::read_to_string(&list) else { return 0 };
+    let Ok(text) = read_text(&list) else { return 0 };
     if text.trim().is_empty() {
         return 0;
     }
@@ -2090,7 +2122,7 @@ fn to_recycle_bin(p: &Path) -> bool {
 /// Files the phone has just finished copying in, from `<backup>\.smbsync\arrived.tsv`
 /// ("rel<TAB>size" lines, written by the phone after each backup).
 pub fn read_arrived(src: &Path) -> std::collections::HashMap<String, u64> {
-    fs::read_to_string(src.join(APP_DIR).join("arrived.tsv"))
+    read_text(&src.join(APP_DIR).join("arrived.tsv"))
         .map(|t| {
             t.lines()
                 .filter_map(|l| {

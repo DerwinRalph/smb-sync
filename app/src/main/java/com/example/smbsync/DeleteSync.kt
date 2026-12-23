@@ -20,7 +20,8 @@ class DeleteResult(val onPc: Int, val onPhone: Int, val held: Int, val errors: L
  * Two-way deletes for photo backup. A file both sides had (it is in the backup's state file) and that is now
  * gone from one side is deleted on the other: into the PC's .smbsync/deleted folder or the phone's trash, so it
  * can be got back for [keepMs]. Nothing is deleted when a side can't be read, when the other side's file has
- * changed since the backup, or (unless [allowMany]) when more than half of the files seem gone at once.
+ * changed since the backup, or (unless [allowMany]) when more than half of the files seem gone at once, or when
+ * the PC has none of them any more (another drive or folder in its place).
  */
 class DeleteSync(
     private val root: File,
@@ -40,19 +41,7 @@ class DeleteSync(
     /** Looks for files that were moved on the PC, so the phone follows instead of deleting. */
     private val moves: FollowMoves? = null,
 ) {
-    /** PC listings by folder: name (lower case) → size. null = couldn't tell; empty = the folder is gone. */
-    private val dirs = HashMap<String, Map<String, Meta>?>()
-
-    private fun pcDir(dir: String): Map<String, Meta>? = dirs.getOrPut(dir) {
-        try {
-            pc.list(dir).associateBy { it.name.lowercase() }
-        } catch (_: Exception) {
-            if (dir.isEmpty()) return@getOrPut null
-            // The folder is only "gone" if its parent can be listed and doesn't have it.
-            val parent = pcDir(dir.substringBeforeLast('/', "")) ?: return@getOrPut null
-            if (parent.containsKey(dir.substringAfterLast('/').lowercase())) null else emptyMap()
-        }
-    }
+    private val listing = PcListing(pc)
 
     fun run(): DeleteResult {
         val entries = loadBackedUp(stateFile)
@@ -62,21 +51,23 @@ class DeleteSync(
         // A phone folder that can't be read or looks empty says nothing about what was deleted.
         if (root.list().isNullOrEmpty()) return DeleteResult(0, 0, 0, errors)
         if (!pc.isConnected) pc.connect()
-        if (!pc.baseExists() || pcDir("") == null) return DeleteResult(0, 0, 0, errors)
+        if (!pc.baseExists() || listing.dir("") == null) return DeleteResult(0, 0, 0, errors)
 
         val forget = HashSet<String>()
-        val delPc = ArrayList<BackedUp>()
+        val delPc = ArrayList<Pair<BackedUp, String>>()
+        var phoneHas = 0
         val delPhone = ArrayList<BackedUp>()
         for (e in entries.values) {
             if (stopped()) throw SyncAbort("Stopped")
             if (e.rel in unsure) continue
             val phoneFile = File(root, e.rel)
             val onPhone = phoneFile.isFile
-            val listing = pcDir(e.target.substringBeforeLast('/', "")) ?: continue
-            val pcFile = listing[e.target.substringAfterLast('/').lowercase()]?.takeIf { !it.dir }
+            if (onPhone) phoneHas++
+            if (!listing.knows(e.target)) continue
+            val pcFile = listing.file(e.target)
             when {
                 !onPhone && pcFile == null -> forget += e.rel
-                !onPhone -> if (pcFile!!.size == e.size) delPc += e else forget += e.rel // changed on the PC: keep it
+                !onPhone -> if (pcFile!!.size == e.size) delPc += e to pcFile.path else forget += e.rel // changed on the PC: keep it
                 pcFile == null -> {
                     val len = phoneFile.length()
                     val mt = phoneFile.lastModified()
@@ -93,31 +84,36 @@ class DeleteSync(
         }
 
         val count = delPc.size + delPhone.size
-        if (count >= 20 && count * 2 > entries.size && !allowMany) {
-            log(LogType.ERROR, errLine(Err.HELD, "", "${plural(count, "file")} waiting. Tap to review."), 0)
+        val nothingLeft = delPhone.isNotEmpty() && delPhone.size == phoneHas - moved.size
+        if ((nothingLeft || count >= 20 && count * 2 > entries.size) && !allowMany) {
+            log(LogType.ERROR, errLine(Err.HELD, "", (if (nothingLeft) "None of them are in the PC folder any more. " else "") + "${plural(count, "file")} waiting. Tap to review."), 0)
             rewrite(entries, forget)
             return DeleteResult(0, 0, count, errors, moved)
         }
 
         var onPc = 0
-        val trashed = ArrayList<String>()
-        for (e in delPc) {
+        // Listed first, then moved: if the connection drops in between, nothing is left behind unlisted.
+        val dests = delPc.map { (_, at) -> freeTrashName(at) }
+        if (delPc.isNotEmpty()) writePcTrashList(readPcTrashList() + delPc.mapIndexed { i, (_, at) -> "${dests[i]}\t${now()}\t$at" })
+        for ((i, del) in delPc.withIndex()) {
+            val (e, at) = del
             if (stopped()) break
             try {
-                val dest = freeTrashName(e.target)
-                pc.mkdirs(dest.substringBeforeLast('/', ""))
-                pc.move(e.target, dest)
-                trashed += "$dest\t${now()}\t${e.target}"
+                pc.mkdirs(dests[i].substringBeforeLast('/', ""))
+                pc.move(at, dests[i])
                 try { pc.deleteFile("$APP_DIR/1080p/${e.target}") } catch (_: Exception) {}
                 forget += e.rel
                 onPc++
                 log(LogType.DEL_PC, e.target, e.size)
             } catch (ex: Exception) {
+                if (lostConnection(ex)) {
+                    rewrite(entries, forget)
+                    throw SyncAbort("PC not reachable")
+                }
                 errors += "${e.target}: ${friendlyError(ex)}"
                 log(LogType.ERROR, errLine(fileErr(ex, Err.DELETE), e.rel, "On the PC: " + rawError(ex)), 0)
             }
         }
-        if (trashed.isNotEmpty()) writePcTrashList(readPcTrashList() + trashed)
 
         var onPhone = 0
         for (e in delPhone) {

@@ -172,7 +172,7 @@ class PhotoBackup(
 
     private fun remember(rel: String, size: Long, mtime: Long, target: String) {
         done[rel] = Done(size, mtime)
-        stateFile.appendText("$rel\t$size\t$mtime\t$target\n")
+        appendLine(stateFile, "$rel\t$size\t$mtime\t$target")
     }
 
     /** Phone files under [root], skipping hidden ones (".thumbnails", ".trashed-…", Samsung ".temp-…"). */
@@ -219,28 +219,37 @@ class PhotoBackup(
         progress(Progress("Checking the PC…"))
         if (!pc.isConnected) pc.connect()
         val items = ArrayList<BackupItem>()
-        for ((dir, files) in todo.groupBy { it.first.substringBeforeLast('/', "") }) {
+        for ((dir, files) in todo.groupBy { pcPath(it.first).substringBeforeLast('/', "") }) {
             if (stopped()) throw SyncAbort("Stopped")
             val onPc = try {
                 pc.list(dir).associateBy { it.name.lowercase() }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                if (lostConnection(e)) throw SyncAbort("PC not reachable")
                 emptyMap() // folder doesn't exist on the PC yet
             }
             val taken = onPc.keys.toHashSet()
             for ((rel, size, mtime) in files) {
-                val name = rel.substringAfterLast('/')
+                val target = pcPath(rel)
+                val name = target.substringAfterLast('/')
                 val there = onPc[name.lowercase()]
                 when {
-                    there == null -> {
-                        items += BackupItem(rel, rel, size, mtime)
+                    there == null && name.lowercase() !in taken -> {
+                        items += BackupItem(rel, target, size, mtime)
                         taken += name.lowercase()
                     }
-                    !there.dir && there.size == size -> {
+                    there != null && !there.dir && there.size == size -> {
                         // Already on the PC (copied before this app, or by an earlier version of it).
-                        remember(rel, size, mtime, rel)
+                        remember(rel, size, mtime, target)
                         alreadyThere++
                     }
                     else -> {
+                        // Copied as "name (2)" earlier, and forgotten since (a recheck or reinstall).
+                        val twin = numbered(name).let { r -> onPc.values.firstOrNull { !it.dir && it.size == size && kotlin.math.abs(it.mtime - mtime) <= 2000 && r.matches(it.name) } }
+                        if (twin != null) {
+                            remember(rel, size, mtime, if (dir.isEmpty()) twin.name else "$dir/${twin.name}")
+                            alreadyThere++
+                            continue
+                        }
                         val alt = freeName(name, taken)
                         taken += alt.lowercase()
                         items += BackupItem(rel, if (dir.isEmpty()) alt else "$dir/$alt", size, mtime)
@@ -249,6 +258,12 @@ class PhotoBackup(
             }
         }
         return items
+    }
+
+    /** Matches "IMG_1 (2).jpg", "IMG_1 (3).jpg", … for "IMG_1.jpg". */
+    private fun numbered(name: String): Regex {
+        val dot = name.lastIndexOf('.').takeIf { it > 0 } ?: name.length
+        return Regex(Regex.escape(name.substring(0, dot)) + " \\(\\d+\\)" + Regex.escape(name.substring(dot)), RegexOption.IGNORE_CASE)
     }
 
     /** "IMG_1.jpg" → "IMG_1 (2).jpg", "IMG_1 (3).jpg", … whichever is free. */
@@ -327,14 +342,15 @@ class PhotoBackup(
                 sent++
                 sentBytes += item.size
                 sentFiles += item.target to item.size
-                if (item.renamed) log(LogType.CONFLICT, "${item.rel} → ${item.target} (PC has a different file with that name)", item.size)
+                if (item.renamed) log(LogType.CONFLICT, "${item.rel} → ${item.target} (" + (if (item.target == pcPath(item.rel)) "Windows can't store that name" else "PC has a different file with that name") + ")", item.size)
                 else log(LogType.UP, item.rel, item.size)
             } catch (e: Exception) {
                 if (stopped()) throw SyncAbort(if (sent > 0) "Stopped – $sent sent to PC" else "Stopped")
+                // The rest would fail the same way: one message, and the next run carries on from here.
+                if (!pc.isConnected || lostConnection(e)) throw SyncAbort("PC not reachable" + if (sent > 0) " – $sent sent to PC" else "")
                 val msg = "${item.rel}: ${friendlyError(e)}"
                 errors += msg
                 log(LogType.ERROR, errLine(fileErr(e, Err.COPY), item.rel, rawError(e)), 0)
-                if (!pc.isConnected) throw SyncAbort("PC not reachable")
             }
             moved += item.size
         }

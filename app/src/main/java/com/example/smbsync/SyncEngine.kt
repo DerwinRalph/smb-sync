@@ -278,6 +278,12 @@ class SyncEngine(
             if (ignored(f.name, false)) continue
             val r = if (rel.isEmpty()) f.name else "$rel/${f.name}"
             if (excluded(r, f.name)) continue
+            // The PC would keep it under another name, and the next sync would take the missing one for deleted.
+            if (badOnPc(f.name)) {
+                if (canUp) log(LogType.ERROR, errLine(Err.BAD_NAME, r, "Left out of this sync"), 0)
+                unknown += r
+                continue
+            }
             if (f.isDirectory) {
                 if (!pair.subfolders) continue
                 out[key(r)] = Meta(r, true, 0, 0)
@@ -298,7 +304,7 @@ class SyncEngine(
         val kids = try {
             smb.list(rel)
         } catch (e: Exception) {
-            if (rel.isEmpty() || !smb.isConnected) throw e
+            if (rel.isEmpty() || !smb.isConnected || lostConnection(e)) throw e
             log(LogType.ERROR, errLine(fileErr(e, Err.READ_DIR), rel, rawError(e)), 0)
             unknown += rel
             return
@@ -542,11 +548,12 @@ class SyncEngine(
                     res.cancelled = true
                     return
                 }
+                // The rest would fail the same way: one message instead of one per file.
+                if (!smb.isConnected || lostConnection(e)) throw SyncAbort("Connection to the PC was lost (${res.summary()})")
                 val msg = friendlyError(e)
                 res.errors += "${a.path}: $msg"
                 val err = if (a.type == LogType.DEL_PHONE || a.type == LogType.DEL_PC) Err.DELETE else Err.COPY
                 log(LogType.ERROR, errLine(fileErr(e, err), a.path, rawError(e)), 0)
-                if (!smb.isConnected) throw SyncAbort("Connection to the PC was lost (${res.summary()})")
             }
             doneBytes += a.bytes
             innerBase = 0

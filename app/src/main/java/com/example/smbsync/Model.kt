@@ -195,6 +195,7 @@ object PairStore {
     fun get(id: String) = pairs.value.firstOrNull { it.id == id }
     fun stateFile(id: String) = File(dir, "state_$id.tsv")
     /** Videos this phone swapped for the PC's small copies (never cleared by a recheck). */
+    fun swapJournal() = SwapJournal(File(dir, "swap_journal.tsv"))
     fun swapLedger() = SwapLedger(File(dir, "swapped_photos.tsv"))
     fun logFile(id: String) = File(dir, "log_$id.txt")
 

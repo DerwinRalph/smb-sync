@@ -391,6 +391,9 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             val ledger = PairStore.swapLedger()
             val root = java.io.File(ps.phoneFolder)
             val stateFile = PairStore.stateFile(PHOTOS_ID)
+            val journal = PairStore.swapJournal()
+            journal.recover(swapTrash(), ledger, System.currentTimeMillis(), logger::add) { f -> scan(f.path) }
+            var notBackedUp = emptySet<String>()
             var swap: SwapResult? = null
             var dels: DeleteResult? = null
             var left: ShrinkLeft? = null
@@ -407,6 +410,7 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                     SyncStatus.set(PHOTOS_ID, Progress("Checking for moved and deleted files…"))
                     val follow = FollowMoves(root, smb, stateFile, ledger, all = ps.syncDeletes, log = logger::add, stopped = { isStopped })
                     val moves = follow.run()
+                    notBackedUp = moves.notBackedUp
                     if (ps.syncDeletes) {
                         val known = ledger.all()
                         dels = DeleteSync(
@@ -443,7 +447,7 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                         }
                     }
                 }, { isStopped }, marker = markerJson(ps), swapped = { rel, size, mtime ->
-                    swaps[rel]?.let { it.copySize == size && it.copyMtime == mtime } ?: false
+                    rel !in notBackedUp && swaps[rel]?.let { it.copySize == size && it.copyMtime == mtime } ?: false
                 }, waitForNew = manual).run()
                 if (backup.sent > 0 && ps.shrinkVideos) try {
                     putArrived(smb, backup.files, System.currentTimeMillis())
@@ -458,9 +462,10 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                         { p -> SyncStatus.set(PHOTOS_ID, p) }, { isStopped }, minAgeDays = cur.swapAfterDays,
                         scanned = { f -> scan(f.path) },
                         makeSpace = { if (cur.trashHours == 0) swapTrash().empty(System.currentTimeMillis(), 0) },
+                        journal = journal,
                     )
                     fun stillBig() = shrinkLeft(
-                        java.io.File(cur.phoneFolder), PairStore.stateFile(PHOTOS_ID), swapper.manifest(), cur.swapAfterDays, System.currentTimeMillis(),
+                        java.io.File(cur.phoneFolder), PairStore.stateFile(PHOTOS_ID), swapper.manifest(), cur.swapAfterDays, System.currentTimeMillis(), ledger.all(),
                     )
                     // Videos the PC hasn't handled (just sent, or left from a time its app wasn't running), and with
                     // Retry the ones it failed on: ask it to shrink them and wait, so one run does both.
@@ -504,7 +509,9 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             }
             learnPcName()
             // Replaced originals leave the trash after the chosen time.
-            val freedTrash = swapTrash().empty(System.currentTimeMillis(), SettingsStore.settings.value.photos.trashHours * 3_600_000L)
+            val keep = SettingsStore.settings.value.photos
+            val freedTrash = (if (journal.pending) 0 else swapTrash().empty(System.currentTimeMillis(), keep.trashHours * 3_600_000L)) +
+                deletedTrash().empty(System.currentTimeMillis(), keep.deletedKeepDays * 86_400_000L)
             if (freedTrash > 0) logger.add(LogType.INFO, "Emptied ${fmtBytes(freedTrash)} from the app's trash")
             ok = r.errors.isEmpty()
             msg = r.summary() + (swap?.takeIf { it.swapped > 0 }?.let { " · " + it.summary() } ?: "") +

@@ -34,6 +34,7 @@ enum class Err(val code: String, val title: String, val hint: String) {
     PHONE_FULL("FILE-08", "Not enough space on phone", "Original kept on phone."),
     MOVE("FILE-09", "Could not move file on PC", "Retries on the next run."),
     MAYBE_MOVED("FILE-10", "Video may have been moved", "The original on the PC is kept."),
+    BAD_NAME("FILE-11", "Name not allowed on Windows", "Rename it to sync it. Nothing was changed."),
     RUN("RUN-01", "Could not finish", "Retries on the next run."),
     ;
 

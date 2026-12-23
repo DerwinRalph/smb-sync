@@ -140,7 +140,7 @@ class SmbIntegrationTest {
 
     @Test
     fun fullSyncCycle_overRealSmb() {
-        val big = ByteArray(12 * 1024 * 1024) { (it * 31 % 256).toByte() }
+        val big = ByteArray(60 * 1024 * 1024) { (it * 31 % 256).toByte() }
         writePhone("photo one.jpg", "phone photo".toByteArray())
         writePhone("Camera/clip.mp4", big)
         writePhone("Ünïcödé – ファイル.txt", "unicode".toByteArray())

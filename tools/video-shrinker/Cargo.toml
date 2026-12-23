@@ -1,6 +1,6 @@
 [package]
 name = "video-shrinker"
-version = "2.4.0"
+version = "2.4.1"
 edition = "2021"
 description = "Watches the photo backup folder and makes 1080p HEVC copies of videos into a separate folder. Never changes the originals."
 
