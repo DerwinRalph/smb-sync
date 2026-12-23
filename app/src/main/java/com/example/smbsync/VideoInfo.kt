@@ -103,12 +103,47 @@ class VideoInfo(private val udta: List<Box>, private val meta: ByteArray?, priva
             val moov = src.read(off, size.toInt())
             val kids = children(moov, 8)
             val track = kids.firstOrNull { it.type == "trak" && isVideo(it.raw) }
+            val meta = kids.firstOrNull { it.type == "meta" }?.raw
+            var udta = kids.filter { it.type == "udta" }.flatMap { children(it.raw, 8) }
+            // Android phones name themselves in "auth", which is what Gallery shows. iPhones and others only use
+            // their own entry, so their model is written there as well.
+            if (udta.none { it.type == "auth" }) (meta?.let(::model) ?: quickTimeModel(udta))?.let { udta = listOf(auth(it)) + udta }
             return VideoInfo(
-                kids.filter { it.type == "udta" }.flatMap { children(it.raw, 8) },
-                kids.firstOrNull { it.type == "meta" }?.raw,
+                udta,
+                meta,
                 track?.let { t -> children(t.raw, 8).firstOrNull { it.type == "meta" }?.raw },
             )
         }
+
+        /** "iPhone 18 Pro" from a `moov/meta` box (a list of names, then values by position). */
+        private fun model(meta: ByteArray): String? = try {
+            val start = if (meta.size >= 16 && type(meta, 12) == "hdlr") 8 else 12 // QuickTime or MP4 form
+            val parts = children(meta, start)
+            val keys = parts.first { it.type == "keys" }.raw
+            val names = ArrayList<String>()
+            var i = 16
+            while (i + 8 <= keys.size) {
+                val n = u32(keys, i).toInt()
+                if (n < 8 || i + n > keys.size) break
+                names += String(keys, i + 8, n - 8, Charsets.UTF_8)
+                i += n
+            }
+            val at = names.indexOfFirst { it == "com.apple.quicktime.model" || it == "com.android.model" } + 1
+            children(parts.first { it.type == "ilst" }.raw, 8).firstOrNull { at > 0 && u32(it.raw, 4) == at.toLong() }
+                ?.let { item -> children(item.raw, 8).first { it.type == "data" }.raw }
+                ?.let { d -> String(d, 16, d.size - 16, Charsets.UTF_8).trim('\u0000', ' ').ifEmpty { null } }
+        } catch (_: Exception) {
+            null
+        }
+
+        /** The model in the older QuickTime form used by many cameras: `udta/©mod`, length, language, text. */
+        private fun quickTimeModel(udta: List<Box>): String? = udta.firstOrNull { it.type == "\u00a9mod" && it.raw.size > 12 }?.raw?.let { b ->
+            val n = ((b[8].toInt() and 255) shl 8) or (b[9].toInt() and 255)
+            String(b, 12, minOf(n, b.size - 12), Charsets.UTF_8).trim('\u0000', ' ').ifEmpty { null }
+        }
+
+        /** Same layout as a Samsung phone's: version and flags, language "eng", text, end. */
+        private fun auth(name: String) = Box("auth", box("auth", listOf(byteArrayOf(0, 0, 0, 0, 0x15, 0xC7.toByte()), name.toByteArray(), byteArrayOf(0))))
 
         private fun u32(b: ByteArray, i: Int): Long =
             ((b[i].toLong() and 255) shl 24) or ((b[i + 1].toLong() and 255) shl 16) or ((b[i + 2].toLong() and 255) shl 8) or (b[i + 3].toLong() and 255)

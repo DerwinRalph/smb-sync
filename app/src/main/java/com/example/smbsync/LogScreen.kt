@@ -32,6 +32,8 @@ class LogRun(val start: LogEntry?, val end: LogEntry?, val rows: List<LogEntry>,
     val time: Long get() = (start ?: rows.firstOrNull() ?: end)?.time ?: 0
     val key: String get() = "$owner-$time"
     val failed: Boolean get() = end?.type == LogType.FAILED
+    /** A "Restore video info" run rather than a backup. */
+    val restore: Boolean get() = start?.text?.startsWith(RESTORE) == true
     fun of(vararg t: LogType) = rows.filter { it.type in t }
     /** Problems with their parts; lines from older app versions become a plain "could not finish" with the old text. */
     val problems: List<Problem> by lazy { of(LogType.ERROR).map { Problem.parse(it.text, it.time) ?: Problem(Err.RUN, "", it.text, it.time, it.time) } }
@@ -120,6 +122,7 @@ fun runResult(run: LogRun, running: Boolean = false): Pair<String, Boolean> {
         bad.size == 1 && bad[0].rel.isEmpty() -> bad[0].err.title to true
         bad.isNotEmpty() -> plural(bad.size, "problem") to true
         run.failed -> run.end.text to false // stopped, or the PC was out of reach on a scheduled run
+        run.restore -> run.end.text to false
         run.quiet -> "Nothing new" to false
         else -> "" to false
     }
@@ -219,6 +222,7 @@ private fun RunCard(run: LogRun, startOpen: Boolean, showOwner: Boolean, running
             if (showOwner) Text(logName(run.owner), style = MaterialTheme.typography.labelLarge, color = cs.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(dayLabel(ctx, run.time), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.width(12.dp))
                 val right = result.ifEmpty { groups.firstOrNull()?.summary ?: "" }
                 Text(right, style = mid, color = if (bad) cs.error else dim, maxLines = 2)
             }

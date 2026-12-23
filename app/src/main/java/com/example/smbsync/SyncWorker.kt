@@ -87,12 +87,12 @@ object Scheduler {
         wm.cancelAllWorkByTag(timedTag(id))
     }
 
-    /** [retry] also asks the PC to try the videos it failed on again. */
-    fun syncNow(ctx: Context, id: String, allowDeletes: Boolean = false, retry: Boolean = false) {
+    /** [retry] also asks the PC to try the videos it failed on again; [restore] only restores video info. */
+    fun syncNow(ctx: Context, id: String, allowDeletes: Boolean = false, retry: Boolean = false, restore: Boolean = false) {
         SyncStatus.set(id, Progress("Starting…"))
         val req = OneTimeWorkRequestBuilder<SyncWorker>()
             .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-            .setInputData(workDataOf("pairId" to id, "manual" to true, "allowDeletes" to allowDeletes, "retry" to retry))
+            .setInputData(workDataOf("pairId" to id, "manual" to true, "allowDeletes" to allowDeletes, "retry" to retry, "restore" to restore))
             .build()
         WorkManager.getInstance(ctx).enqueueUniqueWork(manualName(id), ExistingWorkPolicy.REPLACE, req)
     }
@@ -120,6 +120,9 @@ object Scheduler {
         WorkManager.getInstance(ctx).cancelUniqueWork(manualName(id))
     }
 }
+
+/** How a "Restore video info" run starts in the photo backup log. */
+const val RESTORE = "Restore video info"
 
 class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
     companion object {
@@ -234,7 +237,8 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             }
             withContext(Dispatchers.IO) {
                 try {
-                    if (pair == null) runPhotos(manual, foreground) else runSync(pair, manual, foreground)
+                    if (pair == null && inputData.getBoolean("restore", false)) runRestore()
+                    else if (pair == null) runPhotos(manual, foreground) else runSync(pair, manual, foreground)
                 } finally {
                     flushScan() // so Gallery shows what changed (swapped videos, deletes, downloads)
                 }
@@ -308,6 +312,27 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             flushScan()
             prefs.edit().putBoolean(key, true).apply()
         } catch (_: Exception) {
+        }
+    }
+
+    /** The Restore video info button. Logged as its own entry; the backup's status and problems stay as they are. */
+    private fun runRestore() {
+        val settings = SettingsStore.settings.value
+        val ps = settings.photos
+        val log = SyncLog(PairStore.logFile(PHOTOS_ID))
+        log.add(LogType.START, "$RESTORE · manual")
+        try {
+            if (!android.os.Environment.isExternalStorageManager()) throw SyncAbort("Storage permission needed")
+            val n = Smb(ps.target(settings.pc)).use { smb ->
+                VideoSwap(
+                    java.io.File(ps.phoneFolder), smb, PairStore.swapLedger(), swapTrash(), log::add,
+                    { p -> SyncStatus.set(PHOTOS_ID, p) }, { isStopped }, scanned = { f -> scan(f.path) },
+                ).restoreInfo()
+            }
+            val done = if (n == 0) "No video info was missing" else "Restored info in ${plural(n, "video")}"
+            log.add(LogType.END, if (isStopped) "Stopped. $done" else done)
+        } catch (e: Exception) {
+            log.add(LogType.FAILED, if (e is SyncAbort) e.message ?: "Stopped" else friendlyError(e))
         }
     }
 
@@ -406,8 +431,6 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                         }
                     }
                     swap = swapper.run()
-                    val restored = swapper.restoreInfo()
-                    if (restored > 0) logger.add(LogType.INFO, "Restored camera info in ${plural(restored, "video")}")
                     left = stillBig().also { l ->
                         l.failed.forEach { rel ->
                             val e = after[rel]

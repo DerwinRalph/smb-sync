@@ -154,7 +154,7 @@ class VideoSwapTest {
         assertEquals(listOf("auth", "\u00a9xyz", "loci"), Mp4.udta(now))
         assertTrue(Mp4.text(now).contains("small v") && !Mp4.text(now).contains("picture v"))
         val s = ledger.all()[rel]!!
-        assertTrue(s.info && s.copySize == now.length() && s.copyMtime == now.lastModified())
+        assertTrue(s.copySize == now.length() && s.copyMtime == now.lastModified())
         assertEquals(0, swap().restoreInfo()) // nothing left to restore
     }
 

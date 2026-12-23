@@ -49,6 +49,41 @@ class VideoInfoTest {
         assertArrayEquals(once, copy.readBytes())
     }
 
+    private fun i32(n: Int) = byteArrayOf((n ushr 24).toByte(), (n ushr 16).toByte(), (n ushr 8).toByte(), n.toByte())
+
+    /** A `meta` box with these names and values, as iPhones write it. */
+    private fun appleMeta(vararg kv: Pair<String, String>): ByteArray {
+        val keys = VideoInfo.box("keys", listOf(ByteArray(4), i32(kv.size)) + kv.map { VideoInfo.box("mdta", listOf(it.first.toByteArray())) })
+        val ilst = VideoInfo.box("ilst", kv.mapIndexed { i, it ->
+            val data = VideoInfo.box("data", listOf(i32(1), i32(0), it.second.toByteArray()))
+            i32(8 + data.size) + i32(i + 1) + data
+        })
+        return Mp4.b("meta", Mp4.b("hdlr", "........mdta"), keys, ilst)
+    }
+
+    private fun authOf(f: File) = Mp4.text(f).substringAfter("auth\u0000\u0000\u0000\u0000\u0015\u00c7", "").substringBefore('\u0000')
+
+    @Test
+    fun iphoneAndOtherCamerasGetTheirModelWhereGalleryLooks() {
+        val meta = appleMeta("com.apple.quicktime.make" to "Apple", "com.apple.quicktime.model" to "iPhone 18 Pro", "com.apple.quicktime.software" to "27")
+        fun small() = tmp(Mp4.file(Mp4.moov(listOf(Mp4.b("loci", "earth")), null), Mp4.b("mdat", "small")))
+        val a = small()
+        val orig = tmp(Mp4.file(Mp4.b("mdat", "big"), Mp4.moov(listOf(Mp4.b("\u00a9xyz", "+12")), meta)))
+        assertTrue(info(orig)!!.putInto(a))
+        assertEquals("iPhone 18 Pro", authOf(a))
+        assertEquals(listOf("auth", "\u00a9xyz", "loci"), Mp4.udta(a))
+        assertFalse(info(orig)!!.putInto(a))
+        // The older QuickTime form (Canon, Nikon and others).
+        val b = small()
+        info(tmp(Mp4.file(Mp4.moov(listOf(Mp4.b("\u00a9mod", "\u0000\u0009\u0015\u0000EOS R6 II")), null))))!!.putInto(b)
+        assertEquals("EOS R6 II", authOf(b))
+        // A Samsung video already says it itself.
+        val c = small()
+        info(tmp(Mp4.file(Mp4.moov(listOf(Mp4.b("auth", "own")), meta))))!!.putInto(c)
+        assertEquals(1, Mp4.udta(c).count { it == "auth" })
+        assertEquals("", authOf(c))
+    }
+
     @Test
     fun nothingToDoOrNotAVideo() {
         assertNull(info(tmp("just some text, not a video at all".toByteArray())))

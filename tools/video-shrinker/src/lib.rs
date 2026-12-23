@@ -246,6 +246,10 @@ pub struct Probe {
     pub bitrate: Option<u64>,
     /// Codec of each audio track, in order ("" if ffprobe doesn't know it).
     pub audio: Vec<String>,
+    /// Which stream is the video (a cover picture can come first).
+    pub video_index: Option<u64>,
+    /// Frames per second as stored.
+    pub fps: f64,
 }
 
 pub fn parse_probe(json: &str) -> Result<Probe, String> {
@@ -272,6 +276,13 @@ pub fn parse_probe(json: &str) -> Result<Probe, String> {
             .filter(|s| s["codec_type"] == "audio")
             .map(|s| s["codec_name"].as_str().unwrap_or("").to_string())
             .collect(),
+        video_index: vs["index"].as_u64(),
+        fps: vs["avg_frame_rate"]
+            .as_str()
+            .and_then(|r| r.split_once('/'))
+            .and_then(|(a, b)| Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?))
+            .filter(|f| f.is_finite())
+            .unwrap_or(0.0),
     })
 }
 
@@ -391,7 +402,8 @@ pub const PQ: &str = "smpte2084";
 
 /// Whether to make a copy of a video of `size` bytes, following the folder's settings.
 pub fn decide(p: &Probe, size: u64, s: &ShrinkSettings) -> Decision {
-    if !s.slow_motion && p.capture_fps.map_or(false, |f| f > 60.5) {
+    // Samsung notes the capture rate; iPhones and others just store that many frames.
+    if !s.slow_motion && (p.capture_fps.map_or(false, |f| f > 60.5) || p.fps > 65.0) {
         return Decision::Keep("slow-motion video".into());
     }
     if p.width == 0 || p.height == 0 || p.duration <= 0.0 {
@@ -410,6 +422,9 @@ pub fn decide(p: &Probe, size: u64, s: &ShrinkSettings) -> Decision {
         return Decision::Keep(format!("smaller than {} MB", s.min_size_mb));
     }
     let short_side = p.width.min(p.height);
+    if short_side < 200 {
+        return Decision::Keep("already small".into()); // also below what the GPU can encode
+    }
     if s.above > 0 && short_side <= s.above {
         return Decision::Keep(format!("not above {}p", s.above));
     }
@@ -497,19 +512,19 @@ pub fn append_manifest(path: &Path, e: &Entry) -> std::io::Result<()> {
 // ------------------------------------------------------------------ encoding
 
 /// Raised when the encoder learns to handle more videos: ones that failed before get another try.
-pub const ENCODER_VERSION: u32 = 2;
+pub const ENCODER_VERSION: u32 = 3;
 
 /// Which audio tracks go into the copy, and how. Tracks an MP4 can hold are copied untouched, others (like
 /// PCM) become AAC. Apple's spatial audio (`apple_apac`, an extra track next to the normal AAC one on
 /// iPhones) can't be stored or converted, so it is left out; it stays in the original. An error if that
-/// would leave a video that has sound without any.
-pub fn audio_args(audio: &[String]) -> Result<Vec<String>, String> {
+/// would leave a video that has sound without any. `convert` turns every track into AAC.
+pub fn audio_args(audio: &[String], convert: bool) -> Result<Vec<String>, String> {
     let mut a: Vec<String> = Vec::new();
     let mut n = 0;
     for (i, codec) in audio.iter().enumerate() {
         let how: &[&str] = match codec.as_str() {
             "apple_apac" | "" | "unknown" | "none" => continue,
-            "aac" | "mp3" | "ac3" | "eac3" | "alac" | "opus" | "flac" => &["copy"],
+            "aac" | "mp3" | "ac3" | "eac3" | "alac" | "opus" | "flac" if !convert => &["copy"],
             _ => &["aac", "256k"],
         };
         a.extend(["-map".to_string(), format!("0:a:{i}"), format!("-c:a:{n}"), how[0].into()]);
@@ -527,7 +542,7 @@ pub fn audio_args(audio: &[String]) -> Result<Vec<String>, String> {
 /// The command tested on the real library (see the plan): HEVC on the GPU, at most `target` pixels on the
 /// short side, `audio` from [`audio_args`], metadata (date, GPS) kept. HDR copies are 10-bit Main10 with the
 /// BT.2020 / HDR tags set on the frames (hevc_nvenc ignores -color_trc); ToSdr tone-maps to BT.709.
-pub fn ffmpeg_args(input: &Path, output: &Path, gpu_decode: bool, mode: &Mode, target: u32, cq: u32, audio: &[String]) -> Vec<String> {
+pub fn ffmpeg_args(input: &Path, output: &Path, gpu_decode: bool, mode: &Mode, target: u32, cq: u32, p: &Probe, audio: &[String]) -> Vec<String> {
     let mut a: Vec<String> = vec!["-y".into(), "-hide_banner".into(), "-loglevel".into(), "error".into()];
     if gpu_decode {
         a.extend(["-hwaccel".into(), "cuda".into()]);
@@ -543,19 +558,32 @@ pub fn ffmpeg_args(input: &Path, output: &Path, gpu_decode: bool, mode: &Mode, t
         Mode::Sdr => scale,
     };
     let cq = cq.to_string();
+    let video = p.video_index.map_or("0:v:0".to_string(), |i| format!("0:{i}"));
     for s in [
-        "-map", "0:v:0", "-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", &cq, "-b:v", "0",
+        "-map", &video, "-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", &cq, "-b:v", "0",
         "-maxrate", "12M", "-bufsize", "24M", "-vf", &vf,
     ] {
         a.push(s.into());
     }
     if matches!(mode, Mode::Hdr(_)) {
         a.extend(["-pix_fmt", "p010le", "-profile:v", "main10"].map(String::from));
+    } else if matches!(mode, Mode::Sdr) {
+        // 4:2:0 always: the GPU can't encode 4:2:2 or 4:4:4 (ProRes, some cameras). 10-bit stays 10-bit.
+        if p.pix_fmt.contains("10") || p.pix_fmt.contains("12") {
+            a.extend(["-pix_fmt", "p010le", "-profile:v", "main10"].map(String::from));
+        } else {
+            a.extend(["-pix_fmt", "yuv420p"].map(String::from));
+        }
     }
     a.extend(audio.iter().cloned());
-    for s in ["-tag:v", "hvc1", "-map_metadata", "0", "-movflags", "+faststart", "-f", "mp4"] {
-        a.push(s.into());
-    }
+    // The copy takes the original's place and name, so an MKV stays an MKV; the others are all MP4-like.
+    let mkv = output.extension().is_some_and(|e| e.eq_ignore_ascii_case("mkv"));
+    let tail: &[&str] = if mkv {
+        &["-map_metadata", "0", "-f", "matroska"]
+    } else {
+        &["-tag:v", "hvc1", "-map_metadata", "0", "-movflags", "+faststart", "-f", "mp4"]
+    };
+    a.extend(tail.iter().map(|s| s.to_string()));
     a.push(output.to_string_lossy().into());
     a
 }
@@ -874,8 +902,10 @@ fn process(ctx: &mut Ctx, f: &Found) -> Option<Entry> {
         Mode::Sdr => "",
     };
 
-    let audio = match audio_args(&p.audio) {
-        Ok(a) => a,
+    // The usual way; then without the GPU for reading; then also converting the sound, for odd files.
+    let tries = audio_args(&p.audio, false).and_then(|copy| Ok([(true, copy.clone()), (false, copy), (false, audio_args(&p.audio, true)?)]));
+    let tries = match tries {
+        Ok(t) => t,
         Err(e) => {
             entry.reason = e;
             (ctx.log)(&format!("failed {}: {}", f.rel, entry.reason));
@@ -887,7 +917,8 @@ fn process(ctx: &mut Ctx, f: &Found) -> Option<Entry> {
         entry.reason = format!("can't create {}: {e}", dir.display());
         return Some(entry);
     }
-    let tmp = dir.join(format!(".{}.part.mp4", target.file_name().unwrap().to_string_lossy()));
+    let kind = if f.rel.to_lowercase().ends_with(".mkv") { "mkv" } else { "mp4" };
+    let tmp = dir.join(format!(".{}.part.{kind}", target.file_name().unwrap().to_string_lossy()));
     let started = std::time::Instant::now();
     (ctx.log)(&format!(
         "encode {} ({}x{} {}{}, {:.1} MB)",
@@ -901,13 +932,14 @@ fn process(ctx: &mut Ctx, f: &Found) -> Option<Entry> {
     });
     let mut err = String::new();
     let mut ok = false;
-    for gpu_decode in [true, false] {
-        match run_ffmpeg(ctx, ffmpeg_args(&f.path, &tmp, gpu_decode, &mode, settings.target, settings.cq, &audio), p.duration) {
+    for (gpu_decode, audio) in &tries {
+        match run_ffmpeg(ctx, ffmpeg_args(&f.path, &tmp, *gpu_decode, &mode, settings.target, settings.cq, &p, audio), p.duration) {
             Ok(()) => {
                 ok = true;
                 break;
             }
-            Err(e) => err = e,
+            Err(e) if err.is_empty() => err = e, // the first is about the normal way
+            Err(_) => {}
         }
         if (ctx.stop)() {
             break;
@@ -1099,7 +1131,7 @@ mod tests {
 
     #[test]
     fn audio_tracks() {
-        let f = |c: &[&str]| audio_args(&c.iter().map(|x| x.to_string()).collect::<Vec<_>>()).map(|a| a.join(" "));
+        let f = |c: &[&str]| audio_args(&c.iter().map(|x| x.to_string()).collect::<Vec<_>>(), false).map(|a| a.join(" "));
         assert_eq!(f(&["aac"]).unwrap(), "-map 0:a:0 -c:a:0 copy");
         // iPhone: normal sound plus spatial audio, in either order.
         assert_eq!(f(&["aac", "apple_apac"]).unwrap(), "-map 0:a:0 -c:a:0 copy");
@@ -1107,6 +1139,7 @@ mod tests {
         assert_eq!(f(&["pcm_s16le"]).unwrap(), "-map 0:a:0 -c:a:0 aac -b:a:0 256k");
         assert_eq!(f(&[]).unwrap(), ""); // no sound to begin with
         assert!(f(&["apple_apac"]).is_err()); // never silently mute a video
+        assert_eq!(audio_args(&["aac".into(), "apple_apac".into()], true).unwrap().join(" "), "-map 0:a:0 -c:a:0 aac -b:a:0 256k");
     }
 
     #[test]
@@ -1287,6 +1320,10 @@ mod tests {
         assert_eq!(decide(&p(3840, 2160, "hevc", PQ, None, 50_000_000), 40 * mb, &d), Decision::Encode(Mode::Hdr(PQ.into())));
         assert!(matches!(decide(&p(1920, 1080, "hevc", HLG, None, 8_000_000), 9 * mb, &d), Decision::Keep(_))); // small HDR stays
         assert!(matches!(decide(&p(3840, 2160, "hevc", HLG, Some("120.000000"), 50_000_000), 40 * mb, &d), Decision::Keep(_))); // HDR slow-mo
+        let mut iphone_slowmo = p(3840, 2160, "hevc", HLG, None, 50_000_000);
+        iphone_slowmo.fps = 119.9;
+        assert_eq!(decide(&iphone_slowmo, 40 * mb, &d), Decision::Keep("slow-motion video".into()));
+        assert_eq!(decide(&p(128, 96, "mpeg4", "", None, 900_000), mb, &d), Decision::Keep("already small".into()));
         let mut wide = p(3840, 2160, "hevc", "", None, 50_000_000);
         wide.primaries = "bt2020".into();
         assert!(matches!(decide(&wide, 40 * mb, &d), Decision::Keep(_))); // BT.2020 without a transfer tag
@@ -1362,22 +1399,27 @@ mod tests {
 
     #[test]
     fn ffmpeg_command_matches_the_tested_one() {
-        let aac = audio_args(&["aac".to_string()]).unwrap();
-        let a = ffmpeg_args(Path::new("in.mp4"), Path::new("out.mp4"), true, &Mode::Sdr, 1080, 28, &aac).join(" ");
+        let aac = audio_args(&["aac".to_string()], false).unwrap();
+        let p = Probe::default();
+        let a = ffmpeg_args(Path::new("in.mp4"), Path::new("out.mp4"), true, &Mode::Sdr, 1080, 28, &p, &aac).join(" ");
         assert!(a.contains("-hwaccel cuda -i in.mp4"));
         assert!(a.contains("-c:v hevc_nvenc -preset p5 -rc vbr -cq 28 -b:v 0 -maxrate 12M -bufsize 24M"));
         assert!(a.contains("min(1080,iw)"));
         assert!(a.contains("-map 0:a:0 -c:a:0 copy -tag:v hvc1 -map_metadata 0 -movflags +faststart"));
         assert!(!a.contains("use_metadata_tags")); // writes the date twice
         assert!(a.ends_with("out.mp4"));
-        assert!(!ffmpeg_args(Path::new("i"), Path::new("o"), false, &Mode::Sdr, 1080, 28, &aac).join(" ").contains("hwaccel"));
+        assert!(!ffmpeg_args(Path::new("i"), Path::new("o"), false, &Mode::Sdr, 1080, 28, &p, &aac).join(" ").contains("hwaccel"));
         assert!(!a.contains("p010le"));
-        let h = ffmpeg_args(Path::new("i"), Path::new("o"), true, &Mode::Hdr(HLG.into()), 1080, 28, &aac).join(" ");
+        let h = ffmpeg_args(Path::new("i"), Path::new("o"), true, &Mode::Hdr(HLG.into()), 1080, 28, &p, &aac).join(" ");
         assert!(h.contains(",setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc"));
         assert!(h.contains("-pix_fmt p010le -profile:v main10"));
-        let n = ffmpeg_args(Path::new("i"), Path::new("o"), true, &Mode::ToSdr, 720, 24, &aac).join(" ");
+        let n = ffmpeg_args(Path::new("i"), Path::new("o"), true, &Mode::ToSdr, 720, 24, &p, &aac).join(" ");
         assert!(n.contains("min(720,iw)") && n.contains("tonemap=tonemap=hable") && n.contains("-cq 24"));
         assert!(!n.contains("p010le"));
+        // Another stream order, 10-bit 4:2:2, and an MKV.
+        let q = Probe { video_index: Some(2), pix_fmt: "yuv422p10le".into(), ..Default::default() };
+        let m = ffmpeg_args(Path::new("i.mkv"), Path::new("o.mkv"), false, &Mode::Sdr, 1080, 28, &q, &aac).join(" ");
+        assert!(m.contains("-map 0:2 -c:v") && m.contains("-pix_fmt p010le") && m.ends_with("-f matroska o.mkv") && !m.contains("hvc1"), "{m}");
     }
 }
 

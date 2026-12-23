@@ -116,23 +116,19 @@ fun sha256(f: File): String {
  * the original's size, when. Kept outside the backup memory so a recheck never forgets them.
  */
 class SwapLedger(private val file: File) {
-    class Swap(
-        val rel: String, val copySize: Long, val copyMtime: Long, val origSize: Long, val at: Long,
-        /** The original's camera info has been put into the copy (or it had none). */
-        val info: Boolean = false,
-    )
+    class Swap(val rel: String, val copySize: Long, val copyMtime: Long, val origSize: Long, val at: Long)
 
     fun all(): Map<String, Swap> {
         if (!file.exists()) return emptyMap()
         val m = HashMap<String, Swap>()
         file.forEachLine { l ->
             val p = l.split('\t')
-            if (p.size >= 5) m[p[0]] = Swap(p[0], p[1].toLong(), p[2].toLong(), p[3].toLong(), p[4].toLong(), p.getOrNull(5) == "info")
+            if (p.size >= 5) m[p[0]] = Swap(p[0], p[1].toLong(), p[2].toLong(), p[3].toLong(), p[4].toLong())
         }
         return m
     }
 
-    fun add(s: Swap) = file.appendText("${s.rel}\t${s.copySize}\t${s.copyMtime}\t${s.origSize}\t${s.at}${if (s.info) "\tinfo" else ""}\n")
+    fun add(s: Swap) = file.appendText("${s.rel}\t${s.copySize}\t${s.copyMtime}\t${s.origSize}\t${s.at}\n")
 
     /** True when the phone file at [rel] is the small copy this phone put there (so it is already backed up). */
     fun isSwappedCopy(rel: String, size: Long, mtime: Long): Boolean =
@@ -309,12 +305,10 @@ class VideoSwap(
                 return@forEachIndexed skip(it.rel, "the copy didn't arrive intact")
             }
             // Put back what the camera wrote (model, lens, location…); the copy is fine without it if that fails.
-            val info = try {
+            try {
                 FileBytes(original).use { b -> VideoInfo.of(b) }?.putInto(tmp)
-                true
             } catch (e: Exception) {
                 log(LogType.INFO, "Camera info not copied for ${it.rel}: ${e.message}", 0)
-                false
             }
             val newSize = tmp.length()
             val newSha = sha256(tmp)
@@ -343,7 +337,7 @@ class VideoSwap(
             }
             tmp.delete()
             original.setLastModified(mtime)
-            ledger.add(SwapLedger.Swap(it.rel, original.length(), original.lastModified(), it.size, now(), info))
+            ledger.add(SwapLedger.Swap(it.rel, original.length(), original.lastModified(), it.size, now()))
             scanned(original)
             swapped++
             freed += it.saves
@@ -353,18 +347,19 @@ class VideoSwap(
     }
 
     /**
-     * Videos swapped by older versions lost their camera info: reads it from the originals on the PC and puts it
-     * into the copies here. Only a few KB per video are read; nothing is encoded again. Returns how many were done.
+     * The "Restore video info" button. New swaps carry the camera info over by themselves; this is for videos
+     * swapped before that, or if it ever failed. Reads it from the originals on the PC (a few KB each) and puts it
+     * into the copies here; videos that already have it stay as they are. Returns how many were changed.
      */
     fun restoreInfo(): Int {
-        val todo = ledger.all().values.filter { !it.info }.sortedBy { it.rel }
+        val todo = ledger.all().values.sortedBy { it.rel }
         var done = 0
         todo.forEachIndexed { i, s ->
             if (stopped()) return done
             val f = File(root, s.rel)
             // Only a copy this app put there and nobody has changed since.
             if (!f.isFile || f.length() != s.copySize || f.lastModified() != s.copyMtime) return@forEachIndexed
-            progress(Progress("Restoring video info  ${s.rel}", index = i + 1, count = todo.size))
+            progress(Progress("Checking video info  ${s.rel}", index = i + 1, count = todo.size))
             if (!pc.isConnected) pc.connect()
             val changed = try {
                 pc.open(s.rel).use { b -> if (b.size == s.origSize) VideoInfo.of(b)?.putInto(f) ?: false else false }
@@ -376,10 +371,10 @@ class VideoSwap(
             }
             f.setLastModified(s.copyMtime)
             if (changed) {
+                ledger.add(SwapLedger.Swap(s.rel, f.length(), f.lastModified(), s.origSize, s.at))
                 scanned(f)
                 done++
             }
-            ledger.add(SwapLedger.Swap(s.rel, f.length(), f.lastModified(), s.origSize, s.at, true))
         }
         return done
     }

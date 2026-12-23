@@ -146,7 +146,7 @@ fun PhotosScreen(hasStorage: Boolean, grantStorage: () -> Unit, openSettings: ()
     val runs by produceState<List<LogRun>>(emptyList(), ps.lastRun, busyNow) {
         value = withContext(Dispatchers.IO) { groupRuns(SyncLog(PairStore.logFile(PHOTOS_ID)).read(), PHOTOS_ID) }
     }
-    val last = runs.lastOrNull { it.end != null }
+    val last = runs.lastOrNull { it.end != null && !it.restore }
     val lastFiles = remember(runs) { lastBackup(runs) }
     var showFiles by remember { mutableStateOf(false) }
 

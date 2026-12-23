@@ -12,7 +12,9 @@ Windows Recycle Bin.
 | 4K, 1440p, or 1080p at a high bitrate | 1080p HEVC copy (kept only if it is at least 20 % smaller) |
 | HDR (HLG or PQ) | 1080p **10-bit HDR** copy (Main10, same HDR tags); checked to still be HDR before it is kept |
 | BT.2020 colours without an HDR tag | left as it is |
-| Slow motion (captured above 60 fps) | left as it is |
+| Slow motion (captured or stored above 60 fps) | left as it is |
+| ProRes, 4:2:2 and other camera formats | 1080p HEVC like the rest (10-bit stays 10-bit); an MKV stays an MKV |
+| Damaged, cut off or empty files | reported as damaged; the original is kept |
 | Already 1080p HEVC at 12 Mbit/s or less | left as it is |
 | Names starting with a dot (Samsung `.temp-…`, `.trashed-…`) | ignored |
 | Changed in the last 2 minutes (still arriving) | waits, then gets another pass once old enough |

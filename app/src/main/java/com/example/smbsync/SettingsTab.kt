@@ -203,6 +203,28 @@ private fun FreeSpaceRows() {
     ChoiceRow("Replace videos on the phone", swapAfterLabel(ps.swapAfterDays), SWAP_AFTER_DAYS.map(::swapAfterLabel)) { i -> set { it.copy(swapAfterDays = SWAP_AFTER_DAYS[i]) } }
     ChoiceRow("Keep replaced originals for", trashLabel(ps.trashHours), TRASH_HOURS.map(::trashLabel)) { i -> set { it.copy(trashHours = TRASH_HOURS[i]) } }
     SettingRow("Empty trash", if (trashBytes > 0) fmtBytes(trashBytes) else "Nothing in it", enabled = trashBytes > 0, arrow = false) { confirm = true }
+    val ctx = LocalContext.current
+    val going = SyncStatus.running.collectAsState().value[PHOTOS_ID]
+    var restoring by remember { mutableStateOf(false) }
+    // The result of the last restore, from the log, once it has ended.
+    val result by produceState("", going == null) {
+        if (going == null) {
+            restoring = false
+            value = withContext(Dispatchers.IO) {
+                groupRuns(SyncLog(PairStore.logFile(PHOTOS_ID)).read(), PHOTOS_ID).lastOrNull { it.restore }?.let { "${it.end?.text ?: "Interrupted"}, ${dayLabel(ctx, it.time)}" } ?: ""
+            }
+        }
+    }
+    SettingRow(
+        "Restore video info",
+        when {
+            restoring && going != null && going.count > 0 -> "Checking ${going.index} of ${going.count}"
+            restoring -> "Starting…"
+            result.isNotEmpty() -> result
+            else -> "Copies missing camera details and location from the originals on the PC"
+        },
+        enabled = going == null && ps.configured && settings.pc.isSet, arrow = false,
+    ) { restoring = true; Scheduler.syncNow(ctx, PHOTOS_ID, restore = true) }
     if (confirm) ConfirmDialog(
         "Empty trash?", "Deletes the phone's replaced originals (${fmtBytes(trashBytes)}) for good. The full-quality versions stay on the PC.", "Empty", onNo = { confirm = false },
     ) {

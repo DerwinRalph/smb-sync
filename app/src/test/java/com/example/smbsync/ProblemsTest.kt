@@ -111,6 +111,8 @@ class ProblemsTest {
         val cut = groupRuns(listOf(LogEntry(1, LogType.START, 0, "Photo backup · manual")), PHOTOS_ID).single()
         assertEquals("In progress", runResult(cut, running = true).first)
         assertEquals("Interrupted", runResult(cut).first)
+        val restore = groupRuns(listOf(LogEntry(1, LogType.START, 0, "$RESTORE · manual"), LogEntry(2, LogType.END, 0, "Restored info in 3 videos")), PHOTOS_ID).single()
+        assertEquals("Restored info in 3 videos" to false, runResult(restore))
         val away = run(end = LogType.FAILED)
         assertEquals("PC not reachable" to false, runResult(away)) // scheduled run away from home: said, not alarmed about
         assertEquals(listOf(StepState.NONE), backupSteps(away, photo).map { it.state })
